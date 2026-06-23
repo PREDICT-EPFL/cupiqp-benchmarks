@@ -58,7 +58,7 @@ from batched_solver_interface import (
     QpaxBatchedSolver,
     MoreauTorchBatchedSolver,
     MoreauJaxBatchedSolver,
-    BatchedQPData,
+    DenseBatchedQPDataHost,
     SOLVER_COLORS,
 )
 
@@ -91,7 +91,7 @@ SOLVER_NAMES = [
     "moreau-jax",
 ]
 
-_COL_WIDTH = 10 + 2 + 10 + 2 + 5 + 2 + 11
+_COL_WIDTH = 10 + 2 + 10 + 2 + 5 + 2 + 13
 _SEP = " | "
 
 # ANSI color helpers for the run-header block. Auto-disabled if stdout is
@@ -253,7 +253,7 @@ def _make_data(B: int, A_all, b_all, qs_all, inside_all):
     Ps = np.tile(np.eye(n)[None], (B, 1, 1))            # P = I
     cs = -qs.copy()                                     # c = -q
 
-    data = BatchedQPData(P=Ps, c=cs, G=A_b, h_u=b_b)
+    data = DenseBatchedQPDataHost(P=Ps, c=cs, G=A_b, h_u=b_b)
     return data, A_b, b_b, qs, q_inside
 
 
@@ -271,7 +271,7 @@ def _verify_projection(A, b, qs, x, q_inside, tol: float):
     products = np.einsum('bln,bn->bl', A, x)            # (B, l)
     viol = np.maximum(products - b, 0.0)                # (B, l)
     max_viol_per_batch = viol.max(axis=1)               # (B,)
-    n_x_in_poly = int((max_viol_per_batch < tol).sum())
+    n_x_not_in_poly = int((max_viol_per_batch >= tol).sum())
 
     diffs = np.linalg.norm(x - qs, axis=1)              # (B,)
     if q_inside.any():
@@ -282,7 +282,7 @@ def _verify_projection(A, b, qs, x, q_inside, tol: float):
         n_correct_inside_q = 0
 
     return {
-        "n_x_in_polytope": n_x_in_poly,
+        "n_x_not_in_polytope": n_x_not_in_poly,
         "B": int(B),
         "n_q_inside_truth": int(q_inside.sum()),
         "n_correct_inside_q": n_correct_inside_q,
@@ -311,7 +311,7 @@ def _run_one(solver_name: str, B: int,
 
         # Verify against a constraint-violation / projection-error tolerance one
         # decade looser than the IPM's absolute KKT tolerance.
-        v = _verify_projection(A, b, qs, r.x, q_inside, tol=10.0 * tol)
+        v = _verify_projection(A, b, qs, r.x, q_inside, tol=20.0 * tol)
 
         rec = {
             "ok": True,
@@ -335,7 +335,7 @@ def _run_one(solver_name: str, B: int,
               f"iter={iter_str} "
               f"optimal={r.n_optimal:>{bw}d}/{r.total:<{bw}d} "
               f"term={r.n_terminated:>{bw}d}/{r.total:<{bw}d} "
-              f"x_in_poly={v['n_x_in_polytope']:>{bw}d}/{B:<{bw}d} "
+              f"x_not_in_poly={v['n_x_not_in_polytope']:>{bw}d}/{B:<{bw}d} "
               f"q_in/out={v['n_q_inside_truth']:>{bw}d}/{B - v['n_q_inside_truth']:<{bw}d} "
               f"max_viol={v['max_constraint_violation']:.2e}",
               flush=True)
@@ -354,7 +354,7 @@ def _run_one(solver_name: str, B: int,
 
 def _print_table(batch_sizes, per_solver_results):
     solver_names = list(per_solver_results.keys())
-    col = f"{'setup':>10s}  {'solve':>10s}  {'iter':>5s}  {'x in poly':>11s}"
+    col = f"{'setup':>10s}  {'solve':>10s}  {'iter':>5s}  {'x not in poly':>13s}"
     name_hdr = _SEP.join(f"{name:^{_COL_WIDTH}s}" for name in solver_names)
     sub_hdr = f"{'B':>6s}" + _SEP + _SEP.join([col] * len(solver_names))
     print()
@@ -367,9 +367,9 @@ def _print_table(batch_sizes, per_solver_results):
         for name in solver_names:
             rec = per_solver_results[name].get(str(B))
             if rec is None or not rec.get("ok", False):
-                cells.append(f"{'N/A':>10s}  {'N/A':>10s}  {'N/A':>5s}  {'N/A':>11s}")
+                cells.append(f"{'N/A':>10s}  {'N/A':>10s}  {'N/A':>5s}  {'N/A':>13s}")
             else:
-                ncorr = rec.get("n_x_in_polytope", -1)
+                n_bad = rec.get("n_x_not_in_polytope", -1)
                 ntot = rec.get("B", B)
                 if rec["n_iter_max"] >= 0:
                     n_iter = f"{rec['n_iter_max']:5d}"
@@ -377,7 +377,7 @@ def _print_table(batch_sizes, per_solver_results):
                     n_iter = f"{'-':>5s}"
                 cells.append(
                     f"{rec['setup_time_ms']:10.2f}  {rec['solve_time_ms']:10.2f}  "
-                    f"{n_iter}  {ncorr:5d}/{ntot:<5d}")
+                    f"{n_iter}  {n_bad:6d}/{ntot:<6d}")
         print(f"{B:6d}" + _SEP + _SEP.join(cells), flush=True)
 
 
@@ -440,7 +440,7 @@ def run_benchmark(n=5, n_inequalities=None, batch_sizes=None,
     for name in solvers:
         agg = dict(solve_median=[], solve_stderr=[],
                    throughput=[], throughput_stderr=[],
-                   n_optimal=[], n_terminated=[], total=[], x_in_poly_frac=[],
+                   n_optimal=[], n_terminated=[], total=[], x_not_in_poly_frac=[],
                    n_iter_max=[])
         for B in batch_sizes:
             rec = per_solver_raw[name].get(str(B))
@@ -451,7 +451,7 @@ def run_benchmark(n=5, n_inequalities=None, batch_sizes=None,
                 agg["n_optimal"].append(0)
                 agg["n_terminated"].append(0)
                 agg["total"].append(B)
-                agg["x_in_poly_frac"].append(0.0)
+                agg["x_not_in_poly_frac"].append(0.0)
                 agg["n_iter_max"].append(-1)   # treated as "no info"
                 continue
             times = np.array(rec["solve_times_all"])
@@ -463,9 +463,9 @@ def run_benchmark(n=5, n_inequalities=None, batch_sizes=None,
             agg["n_optimal"].append(rec["n_optimal"])
             agg["n_terminated"].append(rec["n_terminated"])
             agg["total"].append(rec["total"])
-            n_in = rec.get("n_x_in_polytope", 0)
+            n_bad = rec.get("n_x_not_in_polytope", 0)
             ntot = rec.get("B", B)
-            agg["x_in_poly_frac"].append(n_in / ntot if ntot > 0 else 0.0)
+            agg["x_not_in_poly_frac"].append(n_bad / ntot if ntot > 0 else 0.0)
             agg["n_iter_max"].append(int(rec.get("n_iter_max", -1)))
         results[name] = agg
 

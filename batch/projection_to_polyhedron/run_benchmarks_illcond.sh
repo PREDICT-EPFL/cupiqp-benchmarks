@@ -9,9 +9,9 @@
 # results/<tag>_throughput.pdf alongside.
 #
 # Usage:
-#     ./run_benchmarks.sh                 # all configs, with plots
-#     ./run_benchmarks.sh --no-plot       # skip plotting (faster, headless)
-#     ./run_benchmarks.sh --tol 1e-8 ...  # extra flags forwarded to
+#     ./run_benchmarks_illcond.sh                 # all configs, with plots
+#     ./run_benchmarks_illcond.sh --no-plot       # skip plotting (faster, headless)
+#     ./run_benchmarks_illcond.sh --tol 1e-8 ...  # extra flags forwarded to
 #                                            benchmark_projection.py per run
 
 set -euo pipefail
@@ -47,7 +47,8 @@ for arg in "$@"; do
     fi
 done
 
-mkdir -p results
+RESULTS_DIR="results/ill_cond"
+mkdir -p "$RESULTS_DIR"
 
 idx=0
 for cfg in "${CONFIGS[@]}"; do
@@ -63,26 +64,33 @@ for cfg in "${CONFIGS[@]}"; do
 
     tag=$(printf "cfg%02d_n%s_l%s_B%s-%s" \
         "$idx" "$n" "$n_inequalities" "$batch_min" "$batch_max")
-    out_json="results/${tag}.json"
+    out_json="${RESULTS_DIR}/${tag}.json"
+    out_log="${RESULTS_DIR}/${tag}.log"
 
-    echo "==============================================================="
-    echo "  [${idx}] n=${n}, n_inequalities=${n_inequalities}"
-    echo "  Batch sizes: ${batch_part}"
-    echo "  Output:      ${out_json}"
-    echo "==============================================================="
+    # Run the config inside a group whose combined stdout+stderr is teed to a
+    # per-config .log file, so the terminal still shows live output while a
+    # full transcript is saved alongside the JSON. pipefail (set above) makes
+    # the python exit status survive the pipe through tee.
+    {
+        echo "==============================================================="
+        echo "  [${idx}] n=${n}, n_inequalities=${n_inequalities}"
+        echo "  Batch sizes: ${batch_part}"
+        echo "  Output:      ${out_json}"
+        echo "==============================================================="
 
-    "$PYTHON" benchmark_projection.py \
-        --n "$n" \
-        --n-inequalities "$n_inequalities" \
-        --seed "$SEED" \
-        --batch-sizes $batch_part \
-        --save "$out_json" \
-        "${forwarded[@]}"
+        "$PYTHON" benchmark_projection.py \
+            --n "$n" \
+            --n-inequalities "$n_inequalities" \
+            --seed "$SEED" \
+            --batch-sizes $batch_part \
+            --save "$out_json" \
+            "${forwarded[@]}"
 
-    if [[ "$PLOT" -eq 1 ]]; then
-        "$PYTHON" plot_results.py "$out_json" --no-show
-    fi
+        if [[ "$PLOT" -eq 1 ]]; then
+            "$PYTHON" plot_results.py "$out_json" --no-show
+        fi
+    } 2>&1 | tee "$out_log"
 done
 
 echo
-echo "Done. Outputs in $SCRIPT_DIR/results/"
+echo "Done. Outputs in $SCRIPT_DIR/$RESULTS_DIR/"

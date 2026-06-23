@@ -55,7 +55,8 @@ for arg in "$@"; do
     fi
 done
 
-mkdir -p results
+RESULTS_DIR="results/well_cond"
+mkdir -p "$RESULTS_DIR"
 
 idx=0
 for cfg in "${CONFIGS[@]}"; do
@@ -71,30 +72,37 @@ for cfg in "${CONFIGS[@]}"; do
 
     tag=$(printf "cfg%02d_n%s_l%s_B%s-%s_wellcond" \
         "$idx" "$n" "$n_inequalities" "$batch_min" "$batch_max")
-    out_json="results/${tag}.json"
+    out_json="${RESULTS_DIR}/${tag}.json"
+    out_log="${RESULTS_DIR}/${tag}.log"
 
-    echo "==============================================================="
-    echo "  [${idx}] n=${n}, n_inequalities=${n_inequalities} (well-conditioned)"
-    echo "  Batch sizes:      ${batch_part}"
-    echo "  Condition number: ${CONDITION_NUMBER}"
-    echo "  Redundancy frac:  ${REDUNDANCY_FRAC}"
-    echo "  Output:           ${out_json}"
-    echo "==============================================================="
+    # Run the config inside a group whose combined stdout+stderr is teed to a
+    # per-config .log file, so the terminal still shows live output while a
+    # full transcript is saved alongside the JSON. pipefail (set above) makes
+    # the python exit status survive the pipe through tee.
+    {
+        echo "==============================================================="
+        echo "  [${idx}] n=${n}, n_inequalities=${n_inequalities} (well-conditioned)"
+        echo "  Batch sizes:      ${batch_part}"
+        echo "  Condition number: ${CONDITION_NUMBER}"
+        echo "  Redundancy frac:  ${REDUNDANCY_FRAC}"
+        echo "  Output:           ${out_json}"
+        echo "==============================================================="
 
-    "$PYTHON" benchmark_projection.py \
-        --n "$n" \
-        --n-inequalities "$n_inequalities" \
-        --seed "$SEED" \
-        --batch-sizes $batch_part \
-        --condition-number "$CONDITION_NUMBER" \
-        --redundancy-frac "$REDUNDANCY_FRAC" \
-        --save "$out_json" \
-        "${forwarded[@]}"
+        "$PYTHON" benchmark_projection.py \
+            --n "$n" \
+            --n-inequalities "$n_inequalities" \
+            --seed "$SEED" \
+            --batch-sizes $batch_part \
+            --condition-number "$CONDITION_NUMBER" \
+            --redundancy-frac "$REDUNDANCY_FRAC" \
+            --save "$out_json" \
+            "${forwarded[@]}"
 
-    if [[ "$PLOT" -eq 1 ]]; then
-        "$PYTHON" plot_results.py "$out_json" --no-show
-    fi
+        if [[ "$PLOT" -eq 1 ]]; then
+            "$PYTHON" plot_results.py "$out_json" --no-show
+        fi
+    } 2>&1 | tee "$out_log"
 done
 
 echo
-echo "Done. Outputs in $SCRIPT_DIR/results/"
+echo "Done. Outputs in $SCRIPT_DIR/$RESULTS_DIR/"
