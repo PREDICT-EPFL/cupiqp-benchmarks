@@ -5,7 +5,13 @@ Each batch element gets its own polytope, so this benchmarks B projections
 each onto a *different* polytope:
 
     min  0.5 ||x_i - q_i||^2
-    s.t. A_i x_i <= b_i,         i = 1 .. B
+    s.t. A_i x_i <= b_i,
+         -box_scale * D_i <= x_i <= box_scale * D_i,    i = 1 .. B
+
+The per-dimension box bounds guarantee every polytope is bounded in all
+directions (the random half-space rows alone bound it only with high
+probability). By default the box sits well outside the inscribed ellipsoid
+and the query points, so it does not bind and the projection is unchanged.
 
 equivalently, as a strictly-convex batched QP with P = I, c = -q:
 
@@ -44,6 +50,7 @@ import json
 import sys
 import traceback
 from pathlib import Path
+from typing import Tuple
 _repo_root = str(Path(__file__).resolve().parent.parent.parent)
 _batched_dir = str(Path(__file__).resolve().parent.parent)  # batched_problems/
 sys.path.insert(0, _repo_root)
@@ -56,8 +63,14 @@ from batched_solver_interface import (
     CupiqpDenseBatchedSolver,
     CupiqpSparseBatchedSolver,
     QpaxBatchedSolver,
+    CuClarabelBatchedSolver,
+    QocoGpuBatchedSolver,
     MoreauTorchBatchedSolver,
     MoreauJaxBatchedSolver,
+    PiqpSparseCpuBatchedSolver,
+    PiqpDenseCpuBatchedSolver,
+    PiqpDenseCpuSingleSolver,
+    PiqpSparseCpuSingleSolver,
     DenseBatchedQPDataHost,
     SOLVER_COLORS,
 )
@@ -74,28 +87,41 @@ def _nvtx_color(solver_name: str) -> str:
 
 
 _SOLVER_CLASSES = {
-    "cupiqp-dense":   CupiqpDenseBatchedSolver,
-    "cupiqp-sparse":  CupiqpSparseBatchedSolver,
-    "qpax":           QpaxBatchedSolver,
-    # "qpth":         QpthBatchedSolver,  # no reliable per-problem status
-    "moreau-torch":   MoreauTorchBatchedSolver,
-    "moreau-jax":     MoreauJaxBatchedSolver,
+    "cupiqp-dense":         CupiqpDenseBatchedSolver,
+    "cupiqp-sparse":        CupiqpSparseBatchedSolver,
+    "qpax":                 QpaxBatchedSolver,
+    "cuclarabel":           CuClarabelBatchedSolver,
+    "qoco-gpu":             QocoGpuBatchedSolver,
+    # "qpth":               QpthBatchedSolver,  # no reliable per-problem status
+    "moreau-torch":         MoreauTorchBatchedSolver,
+    "moreau-jax":           MoreauJaxBatchedSolver,
+    "piqp-dense":           PiqpDenseCpuSingleSolver,
+    "piqp-sparse":          PiqpSparseCpuSingleSolver,
 }
 
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
     "qpax",
-    "moreau-torch",
+    # "cuclarabel",
+    # "qoco-gpu",
+    # "moreau-torch",
     # "qpth",
-    "moreau-jax",
+    # "moreau-jax",
+    # "piqp-dense",
+    "piqp-sparse",
+    
 ]
 
 _COL_WIDTH = 10 + 2 + 10 + 2 + 5 + 2 + 13
 _SEP = " | "
 
-# ANSI color helpers for the run-header block. Auto-disabled if stdout is
-# not a TTY (e.g. piped to a file) so the .log files stay clean.
+# Verification tolerance = this factor times the solver's absolute tolerance.
+# IPM convergence is in the KKT residual, not the constraint residual, so the
+# post-solve checks (and the inside/outside query labelling, which must use the
+# same threshold to stay consistent) are judged a bit looser than the solver.
+_VERIFY_TOL_FACTOR = 20.0
+
 _USE_COLOR = sys.stdout.isatty()
 _BLUE = "\033[94m" if _USE_COLOR else ""
 _RESET = "\033[0m" if _USE_COLOR else ""
@@ -112,8 +138,23 @@ def _blue(s: str) -> str:
 def generate_polytopes(B: int, n: int, n_inequalities: int, seed: int,
                        slack_lo: float = 0.05, slack_hi: float = 0.5,
                        condition_number: float = 1.0,
-                       redundancy_frac: float = 0.0):
+                       redundancy_frac: float = 0.0,
+                       density: float = 1.0):
     """B random polytopes in R^n, each strictly containing an inscribed ellipsoid.
+
+    The ``density`` knob (in ``(0, 1]``, default 1.0 = fully dense) sets the
+    sparsity of the random constraint matrix ``A``. Each entry of the base
+    Gaussian ``A`` is independently kept with probability ``density`` and zeroed
+    otherwise, so the expected fraction of stored nonzeros is roughly
+    ``density``. ``b`` is derived from the resulting (masked) ``A``, so the
+    inscribed-ellipsoid guarantee below still holds verbatim. At low density a
+    row may become all-zero; that is the trivially-satisfied constraint
+    ``0 <= b`` (with ``b > 0``), simply redundant -- the projection stays well
+    posed because the QP objective ``P = I`` is coercive, so the solution is
+    unique even if the polytope is unbounded. ``density = 1.0`` draws no mask and
+    reproduces the original dense behavior bit-for-bit. The mask is applied to
+    the base rows before any redundancy duplication, so duplicated rows inherit
+    their parent's sparsity pattern (up to the tiny dense ``1e-6`` perturbation).
 
     Two ill-conditioning knobs (both default to off, reproducing the original
     "isotropic, unit ball inside" behavior):
@@ -140,11 +181,19 @@ def generate_polytopes(B: int, n: int, n_inequalities: int, seed: int,
         raise ValueError(f"condition_number={condition_number} must be >= 1.0")
     if not (0.0 <= redundancy_frac < 1.0):
         raise ValueError(f"redundancy_frac={redundancy_frac} must be in [0, 1)")
+    if not (0.0 < density <= 1.0):
+        raise ValueError(f"density={density} must be in (0, 1]")
 
     rng = np.random.default_rng(seed)
 
     # 1) Random base rows, A ~ N(0, I).
     A = rng.standard_normal((B, n_inequalities, n))
+
+    # 1b) Optional sparsity: keep each entry with probability ``density``, zero
+    #     the rest, so nnz(A) / A.size ~= density. Guarded by density < 1.0 so
+    #     the dense default draws no extra randoms and reproduces prior runs.
+    if density < 1.0:
+        A *= (rng.random((B, n_inequalities, n)) < density)
 
     # 2) Optional near-redundant rows (replaces the LAST n_dup slots so the
     #    "normal" rows live in a contiguous prefix). Cap n_dup so at least
@@ -157,7 +206,6 @@ def generate_polytopes(B: int, n: int, n_inequalities: int, seed: int,
         # Per-batch independent parent selection so different polytopes have
         # different degenerate vertex structure.
         parent_idx = rng.integers(0, n_normal, size=(B, n_dup))
-        # ``np.take_along_axis`` indexes along the row axis (axis=1).
         parents = np.take_along_axis(
             A, parent_idx[..., None], axis=1
         )  # (B, n_dup, n)
@@ -183,7 +231,7 @@ def generate_polytopes(B: int, n: int, n_inequalities: int, seed: int,
     return A, b, D
 
 
-def generate_queries(B: int, n: int, A: np.ndarray, b: np.ndarray, D: np.ndarray,
+def generate_queries(B: int, n: int, D: np.ndarray,
                      seed: int,
                      in_radius_lo: float = 0.0, in_radius_hi: float = 0.95,
                      out_radius_lo: float = 3.0, out_radius_hi: float = 6.0):
@@ -198,8 +246,9 @@ def generate_queries(B: int, n: int, A: np.ndarray, b: np.ndarray, D: np.ndarray
     polytope along directions where the polytope extends beyond the ellipsoid
     (by ``slack`` per facet); membership is therefore checked post-hoc.
 
-    Returns ``(qs, inside_mask)``. The mask is the *actual* membership
-    (A_i @ q_i <= b_i for all rows, vectorized over batches).
+    Returns ``qs`` of shape ``(B, n)``. Actual polytope membership is computed
+    by the caller once the box bounds are known (a query is inside only if it
+    satisfies both ``A_i q_i <= b_i`` and the box ``x_l <= q_i <= x_u``).
     """
     rng = np.random.default_rng(seed + 1)
     n_in = B // 2
@@ -215,32 +264,80 @@ def generate_queries(B: int, n: int, A: np.ndarray, b: np.ndarray, D: np.ndarray
     qs = D * (z * r[:, None])                                     # (B, n)
     perm = rng.permutation(B)
     qs = qs[perm]
-
-    # Per-batch membership: A[i] @ qs[i] <= b[i].
-    products = np.einsum('bln,bn->bl', A, qs)                     # (B, l)
-    inside_mask = (products <= b + 1e-9).all(axis=1)
-    return qs, inside_mask
+    return qs
 
 
 def generate_problem(B_max: int, n: int, n_inequalities: int, seed: int,
                      condition_number: float = 1.0,
-                     redundancy_frac: float = 0.0):
-    """One-shot generation of the full polytope batch + queries."""
+                     redundancy_frac: float = 0.0,
+                     density: float = 1.0,
+                     box_scale: float = 100.0,
+                     tol: float = _VERIFY_TOL_FACTOR * 1e-6):
+    """One-shot generation of the full polytope batch + queries.
+
+    Per-dimension box bounds ``-box_scale * D <= x <= box_scale * D`` are added
+    so every polytope is a bounded set in every coordinate direction (the
+    random half-space rows alone bound the polytope only with high
+    probability). ``D`` are the inscribed-ellipsoid half-axes, so the box scales
+    with the anisotropic geometry. With the default ``box_scale`` the box sits
+    well outside the inscribed ellipsoid and the generated query points, so it
+    does not bind for the projection (the solution is unchanged); it only caps
+    any otherwise-unbounded direction.
+
+    ``tol`` is the relative tolerance used to label a query inside / outside its
+    polytope. It should match the post-solve verification tolerance (the caller
+    passes ``_VERIFY_TOL_FACTOR * solver_tol``) so the ground-truth label and the
+    after-solve check agree on what counts as feasible. Returns
+    ``(A, b, qs, inside_mask, x_l, x_u)``.
+    """
     A, b, D = generate_polytopes(
         B_max, n, n_inequalities, seed,
         condition_number=condition_number,
         redundancy_frac=redundancy_frac,
+        density=density,
     )
-    qs, inside_mask = generate_queries(B_max, n, A, b, D, seed)
-    return A, b, qs, inside_mask
+    qs = generate_queries(B_max, n, D, seed)
+    x_u = box_scale * D                                    # (B_max, n)
+    x_l = -x_u
+
+    # Actual polytope membership now that the box bounds are known: a query is
+    # inside only if it satisfies both the half-space rows A_i q_i <= b_i and
+    # the per-axis box x_l <= q_i <= x_u. Both use the relative tolerance ``tol``
+    # -- the rows scaled by the polytope data magnitude max(||A_i||, ||b_i||) and
+    # the box by its own magnitude |x_u| -- so the label stays meaningful for
+    # large / ill-conditioned polytopes and matches the after-solve check in
+    # _verify_projection (which uses the same ``tol`` and scales).
+    A_scale = np.linalg.norm(A, axis=(1, 2))               # (B_max,)
+    b_scale = np.linalg.norm(b, ord=np.inf, axis=1)        # (B_max,)
+    scale = np.maximum(A_scale, b_scale)                   # (B_max,)
+    products = np.einsum('bln,bn->bl', A, qs)              # (B_max, l)
+    in_rows = (products - b <= tol * scale[:, None]).all(axis=1)
+    in_box = ((qs - x_u <= tol * np.abs(x_u)) &
+              (x_l - qs <= tol * np.abs(x_u))).all(axis=1)
+    inside_mask = in_rows & in_box
+    return A, b, qs, inside_mask, x_l, x_u
 
 
 # ----------------------------------------------------------------------
 # QP-batch + correctness check.
 # ----------------------------------------------------------------------
 
-def _make_data(B: int, A_all, b_all, qs_all, inside_all):
-    """Slice the pre-generated arrays to batch size B and build BatchedQPData."""
+def _make_data(
+    B: int,
+    A_all: np.ndarray,
+    b_all: np.ndarray,
+    qs_all: np.ndarray,
+    inside_all: np.ndarray,
+    xl_all: np.ndarray,
+    xu_all: np.ndarray,
+) -> Tuple[DenseBatchedQPDataHost, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Slice the pre-generated arrays to batch size B and build BatchedQPData.
+
+    Returns ``(data, A, b, qs, q_inside)`` for the leading ``B`` problems:
+    the ``DenseBatchedQPDataHost`` QP plus the sliced constraint matrix ``A``
+    ``(B, l, n)``, offsets ``b`` ``(B, l)``, query points ``qs`` ``(B, n)``,
+    and the boolean inside-polytope mask ``q_inside`` ``(B,)``.
+    """
     if B > qs_all.shape[0]:
         raise ValueError(f"B={B} exceeds B_max={qs_all.shape[0]}; "
                          f"increase the largest --batch-sizes value upfront.")
@@ -248,35 +345,64 @@ def _make_data(B: int, A_all, b_all, qs_all, inside_all):
     b_b = b_all[:B]                                     # (B, l)
     qs = qs_all[:B]                                     # (B, n)
     q_inside = inside_all[:B]                           # (B,)
+    x_l = xl_all[:B]                                    # (B, n)
+    x_u = xu_all[:B]                                    # (B, n)
     n = A_b.shape[2]
 
     Ps = np.tile(np.eye(n)[None], (B, 1, 1))            # P = I
     cs = -qs.copy()                                     # c = -q
 
-    data = DenseBatchedQPDataHost(P=Ps, c=cs, G=A_b, h_u=b_b)
+    # Box bounds keep every polytope bounded in all directions (see
+    # generate_problem); by default they sit outside the active region.
+    data = DenseBatchedQPDataHost(P=Ps, c=cs, G=A_b, h_u=b_b, x_l=x_l, x_u=x_u)
     return data, A_b, b_b, qs, q_inside
 
 
 def _verify_projection(A, b, qs, x, q_inside, tol: float):
     """Per-batch correctness check (each polytope is its own).
 
-    1. Each x[i] must be inside its polytope (A[i] x[i] <= b[i] + tol).
+    1. Each x[i] must be inside its polytope, judged with a relative tolerance:
+       max(A[i] x[i] - b[i])_+ <= tol * max(||A[i]||_F, ||b[i]||_inf).
     2. If q[i] is already inside polytope_i, then x[i] must equal q[i].
 
-    ``tol`` should be roughly an order of magnitude looser than the solver's
-    absolute tolerance, since IPM convergence is in the KKT residual, not in
-    the constraint residual directly.
+    Args:
+        A: Polytope constraint normals, shape (B, l, n) -- one l-by-n facet
+            matrix per batch member.
+        b: Polytope offsets, shape (B, l); facet i of member k is
+            A[k, i] x <= b[k, i].
+        qs: Query points being projected, one per polytope, shape (B, n).
+            These are the inputs to the projection, not the solver output.
+        x: Solver solutions, shape (B, n); x[i] is the computed projection of
+            qs[i] onto polytope_i.
+        q_inside: Boolean mask, shape (B,), True where qs[i] actually lies
+            inside polytope_i. For those members the projection is the query
+            itself, so x[i] must match qs[i] (check 2).
+        tol: Relative pass/fail threshold (multiplied by each polytope's data
+            scale for both checks). Should be roughly an order of magnitude
+            looser than the solver's absolute tolerance, since IPM convergence
+            is in the KKT residual, not in the constraint residual directly.
     """
     B = qs.shape[0]
+
+    # Per-problem data scale max(||A_i||_F, ||b_i||_inf), used to make both the
+    # constraint-violation check and the projection-error check relative (and
+    # independent of batch size).
+    A_scale = np.linalg.norm(A, axis=(1, 2))                # (B,) Frobenius per member
+    b_scale = np.linalg.norm(b, ord=np.inf, axis=1)         # (B,) max-abs per member
+    scale = np.maximum(A_scale, b_scale)                    # (B,)
+
     products = np.einsum('bln,bn->bl', A, x)            # (B, l)
     viol = np.maximum(products - b, 0.0)                # (B, l)
     max_viol_per_batch = viol.max(axis=1)               # (B,)
-    n_x_not_in_poly = int((max_viol_per_batch >= tol).sum())
+    # x[i] is inside polytope i when its worst row violation is small relative
+    # to that polytope's data scale: max(A_i x - b_i)_+ <= tol * scale_i.
+    n_x_not_in_poly = int((max_viol_per_batch >= tol * scale).sum())
 
-    diffs = np.linalg.norm(x - qs, axis=1)              # (B,)
+    # Per-problem relative projection error: ||x - q||_inf / scale.
+    relative_diffs = np.linalg.norm(x - qs, axis=1, ord=np.inf) / scale  # (B,)
     if q_inside.any():
-        max_proj_err_inside_q = float(diffs[q_inside].max())
-        n_correct_inside_q = int((diffs[q_inside] < tol).sum())
+        max_proj_err_inside_q = float(relative_diffs[q_inside].max())
+        n_correct_inside_q = int((relative_diffs[q_inside] < tol).sum())
     else:
         max_proj_err_inside_q = 0.0
         n_correct_inside_q = 0
@@ -288,7 +414,7 @@ def _verify_projection(A, b, qs, x, q_inside, tol: float):
         "n_correct_inside_q": n_correct_inside_q,
         "max_constraint_violation": float(max_viol_per_batch.max()),
         "max_proj_err_for_inside_q": max_proj_err_inside_q,
-        "mean_proj_distance": float(diffs.mean()),
+        "mean_proj_distance": float(relative_diffs.mean()),
     }
 
 
@@ -297,21 +423,29 @@ def _verify_projection(A, b, qs, x, q_inside, tol: float):
 # ----------------------------------------------------------------------
 
 def _run_one(solver_name: str, B: int,
-             A_all, b_all, qs_all, inside_all,
-             tol: float, max_iter: int, n_repeats: int):
+             A_all, b_all, qs_all, inside_all, xl_all, xu_all,
+             tol: float, max_iter: int, n_repeats: int,
+             piqp_workers: int = None):
     """Run one solver on one batch size for the projection problem."""
     cls = _SOLVER_CLASSES[solver_name]
     color = _nvtx_color(solver_name)
 
     try:
-        data, A, b, qs, q_inside = _make_data(B, A_all, b_all, qs_all, inside_all)
-        solver = cls(tol_abs=tol, max_iter=max_iter)
+        data, A, b, qs, q_inside = _make_data(
+            B, A_all, b_all, qs_all, inside_all, xl_all, xu_all)
+        kwargs = dict(tol_abs=tol, max_iter=max_iter)
+        # Only the multiprocess PIQP CPU solvers take a worker count.
+        if solver_name in ("piqp-sparse", "piqp-dense"):
+            kwargs["num_workers"] = piqp_workers
+        solver = cls(**kwargs)
         with nvtx.annotate(f"{solver_name}::B={B}::full", color=color):
             r = solver.benchmark(data, n_repeats)
 
-        # Verify against a constraint-violation / projection-error tolerance one
-        # decade looser than the IPM's absolute KKT tolerance.
-        v = _verify_projection(A, b, qs, r.x, q_inside, tol=20.0 * tol)
+        # Verify against a constraint-violation / projection-error tolerance
+        # _VERIFY_TOL_FACTOR times looser than the IPM's absolute KKT tolerance
+        # (the same threshold used to label the queries inside / outside).
+        v = _verify_projection(A, b, qs, r.x, q_inside,
+                               tol=_VERIFY_TOL_FACTOR * tol)
 
         rec = {
             "ok": True,
@@ -382,10 +516,13 @@ def _print_table(batch_sizes, per_solver_results):
 
 
 def run_benchmark(n=5, n_inequalities=None, batch_sizes=None,
-                  tol=1e-8, max_iter=300, n_repeats=10, seed=10,
+                  tol=1e-6, max_iter=100, n_repeats=10, seed=10,
                   solvers=None,
                   condition_number: float = 1.0,
-                  redundancy_frac: float = 0.0):
+                  redundancy_frac: float = 0.0,
+                  density: float = 1.0,
+                  box_scale: float = 100.0,
+                  piqp_workers: int = None):
     if batch_sizes is None:
         batch_sizes = [16, 32, 64, 128, 256, 512]
     if solvers is None:
@@ -405,21 +542,30 @@ def run_benchmark(n=5, n_inequalities=None, batch_sizes=None,
                  else f"ellipsoid with cond=={condition_number:g}")
     print(_blue(f"Polytope projection (per-batch polytope): n={n}, n_inequalities={n_inequalities}, "
                 f"B_max={B_max}, seed={seed}"))
-    print(_blue(f"  min 0.5 ||x_i - q_i||^2  s.t.  A_i x_i <= b_i  (one polytope per batch)"))
+    print(_blue(f"  min 0.5 ||x_i - q_i||^2  s.t.  A_i x_i <= b_i,  |x_i| <= {box_scale:g}*D_i  (one polytope per batch)"))
     print(_blue(f"  Each polytope contains the {inscribed} by construction."))
+    print(_blue(f"  Per-axis box bounds (+/-{box_scale:g}*ellipsoid half-axis) keep every polytope bounded."))
     if condition_number != 1.0 or redundancy_frac > 0.0:
         print(_blue(f"  ill-cond: condition_number={condition_number:g}, "
                     f"redundancy_frac={redundancy_frac:g} "
                     f"(=> {n_dup_effective}/{n_inequalities} near-parallel rows)"))
+    if density < 1.0:
+        print(_blue(f"  sparse A: requested density={density:g} "
+                    f"(fraction of nonzero entries in A)"))
     print(_blue(f"  tol={tol}, max_iter={max_iter}, n_repeats={n_repeats}"))
 
-    A_all, b_all, qs_all, inside_all = generate_problem(
+    A_all, b_all, qs_all, inside_all, xl_all, xu_all = generate_problem(
         B_max, n, n_inequalities, seed,
         condition_number=condition_number,
         redundancy_frac=redundancy_frac,
+        density=density,
+        box_scale=box_scale,
+        tol=_VERIFY_TOL_FACTOR * tol,
     )
+    actual_density = float(np.count_nonzero(A_all) / A_all.size)
     print(_blue(f"  generated {B_max} polytopes/queries: "
-                f"{int(inside_all.sum())} inside / {int((~inside_all).sum())} outside\n"))
+                f"{int(inside_all.sum())} inside / {int((~inside_all).sum())} outside, "
+                f"A nnz fraction={actual_density:.4g}\n"))
 
     per_solver_raw = {name: {} for name in solvers}
     for B in batch_sizes:
@@ -429,8 +575,8 @@ def run_benchmark(n=5, n_inequalities=None, batch_sizes=None,
         with nvtx.annotate(f"sweep::B={B}", color="gray"):
             for name in solvers:
                 per_solver_raw[name][str(B)] = _run_one(
-                    name, B, A_all, b_all, qs_all, inside_all,
-                    tol, max_iter, n_repeats,
+                    name, B, A_all, b_all, qs_all, inside_all, xl_all, xu_all,
+                    tol, max_iter, n_repeats, piqp_workers=piqp_workers,
                 )
                 gc.collect()
 
@@ -473,7 +619,11 @@ def run_benchmark(n=5, n_inequalities=None, batch_sizes=None,
                   seed=int(seed), tol=tol, max_iter=max_iter,
                   condition_number=float(condition_number),
                   redundancy_frac=float(redundancy_frac),
-                  n_dup_effective=int(n_dup_effective))
+                  n_dup_effective=int(n_dup_effective),
+                  density=float(density),
+                  actual_density=actual_density,
+                  box_scale=float(box_scale),
+                  piqp_workers=piqp_workers)
     return results, batch_sizes, params
 
 
@@ -515,7 +665,7 @@ if __name__ == "__main__":
                         "keeps each polytope bounded with high probability.")
     p.add_argument("--seed", type=int, default=10)
 
-    p.add_argument("--tol", type=float, default=1e-8)
+    p.add_argument("--tol", type=float, default=1e-6)
     p.add_argument("--batch-sizes", dest="batch_sizes", type=int, nargs="+", default=None)
     p.add_argument("--max-iter", dest="max_iter", type=int, default=100)
     p.add_argument("--n-repeats", dest="n_repeats", type=int, default=10)
@@ -535,6 +685,24 @@ if __name__ == "__main__":
                         "duplicates (eps=1e-6) of other rows. Causes IPM "
                         "active-set degeneracy. Default 0.5; pass 0.0 for clean "
                         "rows. Capped so that at least n+1 'normal' rows remain.")
+    p.add_argument("--density", dest="density", type=float, default=1.0,
+                   help="Fraction of nonzero entries in the random constraint "
+                        "matrix A (in (0, 1]). Each entry is independently kept "
+                        "with this probability and zeroed otherwise, so nnz(A)/"
+                        "A.size is roughly this value. Default 1.0 (fully dense, "
+                        "no masking). Lower values make A sparse to exercise the "
+                        "sparse solver path.")
+    p.add_argument("--box-scale", dest="box_scale", type=float, default=100.0,
+                   help="Per-axis box bound as a multiple of the inscribed-"
+                        "ellipsoid half-axis: -box_scale*D_i <= x_i <= "
+                        "box_scale*D_i. Guarantees every polytope is bounded in "
+                        "all directions. Default 10.0 sits outside the active "
+                        "region (does not change the projection); lower values "
+                        "tighten the box until it starts to bind.")
+    p.add_argument("--piqp-workers", dest="piqp_workers", type=int, default=None,
+                   help="Number of worker processes for the piqp-sparse / "
+                        "piqp-dense CPU solvers. Default: all CPU cores (capped "
+                        "at the batch size). Ignored by every other solver.")
     args = p.parse_args()
 
     results, batch_sizes, params = run_benchmark(
@@ -544,6 +712,9 @@ if __name__ == "__main__":
         solvers=args.solvers,
         condition_number=args.condition_number,
         redundancy_frac=args.redundancy_frac,
+        density=args.density,
+        box_scale=args.box_scale,
+        piqp_workers=args.piqp_workers,
     )
     save_json(results, batch_sizes, params, args.save)
     print(f"To plot: python plot_results.py {args.save}")

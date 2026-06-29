@@ -24,11 +24,13 @@ from abc import ABC, abstractmethod
 from typing import Union
 from functools import partial
 import importlib.util as _importlib_util
+import os
 import time
 import nvtx
 import numpy as np
-import scipy.sparse as sp_cpu
+import scipy.sparse as sp
 import cupy as cp
+from cupyx.scipy.sparse import csr_matrix as gpu_csr_matrix
 import torch
 import jax
 import jax.numpy as jnp
@@ -71,9 +73,9 @@ SOLVER_COLORS = {
     "qpax":                "green",
     "qpth":                "red",
     "moreau-torch":        "yellow",
-    "moreau-torch-hacked": "orange",
     "moreau-jax":          "purple",
     "jaxopt":              "magenta",
+    "cuclarabel":          "red",
 }
 
 
@@ -138,6 +140,15 @@ class BatchedQPSolver(ABC):
         """
         ...
 
+    def teardown(self) -> None:
+        """Release any resources allocated in ``setup()`` (worker processes,
+        shared memory, etc.). Default is a no-op; ``benchmark()`` always calls
+        it in a ``finally`` so a solver that spawns helpers cleans up even when
+        a solve raises. Must be safe to call when ``setup()`` never ran or has
+        already been torn down.
+        """
+        ...
+
     def benchmark(self, data: DenseBatchedQPDataHost, n_repeats: int = 5,
                   kkt_tol: float = 1e-4) -> BatchedQPResult:
         """Time setup once and solve over n_repeats, return median.
@@ -159,22 +170,26 @@ class BatchedQPSolver(ABC):
         """
         self._prepare_data(data)
 
-        t0 = time.perf_counter()
-        self.setup()
-        t1 = time.perf_counter()
-        setup_time_ms = (t1 - t0) * 1000
-
-        # Warm-up solve
-        self.solve()
-
-        solve_times = []
-        for _ in range(n_repeats):
+        try:
             t0 = time.perf_counter()
-            self.solve()
+            self.setup()
             t1 = time.perf_counter()
-            solve_times.append((t1 - t0) * 1000)
+            setup_time_ms = (t1 - t0) * 1000
 
-        result = self._collect_result()
+            # Warm-up solve
+            self.solve()
+
+            solve_times = []
+            for _ in range(n_repeats):
+                t0 = time.perf_counter()
+                self.solve()
+                t1 = time.perf_counter()
+                solve_times.append((t1 - t0) * 1000)
+
+            result = self._collect_result()
+        finally:
+            self.teardown()
+
         result.setup_time_ms = setup_time_ms
         result.solve_time_ms = float(np.median(solve_times))
         result.solve_times_all = np.asarray(solve_times, dtype=float)
@@ -185,7 +200,7 @@ class BatchedQPSolver(ABC):
             result.dual_residual = kkt_res.dual_residual
             result.compl_residual = kkt_res.complementarity_residual
             result.duality_gap = kkt_res.duality_gap
-            
+
             worst = np.nanmax(np.stack([
                 kkt_res.primal_residual, kkt_res.dual_residual,
                 kkt_res.complementarity_residual, kkt_res.duality_gap], axis=0), axis=0)
@@ -371,36 +386,44 @@ class QpaxBatchedSolver(BatchedQPSolver):
         h_parts = []
         # Row layout of the stacked Gx <= h, in append order, so _collect_result
         # can split qpax's flat slack (s) / dual (z) vectors back into per-bound
-        # fields. Each entry is (base, full_dim, keep_mask): base names the
-        # constraint side ("u"/"l"/"xu"/"xl"), full_dim is the original bound
-        # length (m or n), and keep_mask is a (full_dim,) bool over that bound
-        # (True = row passed to qpax; dropped infinite-bound rows are False).
+        # fields. Each entry is (base, full_dim, finite_mask): base names the
+        # constraint side ("u"/"l"/"xu"/"xl"), full_dim is the bound length
+        # (m or n), and finite_mask is a (B, full_dim) bool marking which rows
+        # carry a real (finite) bound for each batch member.
         ineq_layout = []
 
-        # reformulate PIQP style inequalities to Gx<=h to fit into QPAX
-        def _append_finite_rows(mat, bound, base, full_dim, sign=1.0):
-            finite = np.isfinite(bound)
-            if not np.all(finite == finite[0]):
-                raise ValueError(
-                    "qpax batching requires a uniform finite-bound pattern "
-                    "when filtering infinite inequalities."
-                )
-            mask = finite[0]
-            ineq_layout.append((base, full_dim, mask))
-            if np.any(mask):
-                G_parts.append(sign * jnp.array(mat[:, mask, :], dtype=jdtype))
-                h_parts.append(sign * jnp.array(bound[:, mask], dtype=jdtype))
+        # Reformulate PIQP-style two-sided bounds into one-sided Gx <= h for
+        # qpax. qpax is vmapped over the batch, so every batch member must feed
+        # the same number of inequality rows -- but the *pattern* of finite
+        # bounds may differ across members. So rather than dropping infinite
+        # rows (which would require a uniform pattern), keep all full_dim rows
+        # and replace each infinite-bound row, independently per member, with
+        # the trivially-satisfied constraint 0 . x <= 1. Such a row is always
+        # strictly feasible (slack 1) and well-conditioned, so qpax leaves it
+        # inactive and returns a ~0 multiplier there; _collect_result zeros the
+        # dual / slack on those rows to honor the absent-constraint convention.
+        def _append_all_rows(mat, bound, base, full_dim, sign=1.0):
+            finite = np.isfinite(bound)                              # (B, full_dim)
+            G_side = sign * np.array(mat, dtype=np.float64)          # (B, full_dim, n)
+            h_side = sign * np.array(bound, dtype=np.float64)        # (B, full_dim)
+            inf_rows = ~finite
+            if np.any(inf_rows):
+                G_side[inf_rows, :] = 0.0
+                h_side[inf_rows] = 1.0
+            ineq_layout.append((base, full_dim, finite))
+            G_parts.append(jnp.array(G_side, dtype=jdtype))
+            h_parts.append(jnp.array(h_side, dtype=jdtype))
 
         if data.G is not None and data.h_u is not None:
-            _append_finite_rows(data.G, data.h_u, "u", m)
+            _append_all_rows(data.G, data.h_u, "u", m)
         if data.G is not None and data.h_l is not None:
-            _append_finite_rows(data.G, data.h_l, "l", m, sign=-1.0)
+            _append_all_rows(data.G, data.h_l, "l", m, sign=-1.0)
         if data.x_u is not None:
             eye_b = np.broadcast_to(np.eye(n, dtype=data.x_u.dtype), (B, n, n))
-            _append_finite_rows(eye_b, data.x_u, "xu", n)
+            _append_all_rows(eye_b, data.x_u, "xu", n)
         if data.x_l is not None:
             eye_b = np.broadcast_to(np.eye(n, dtype=data.x_l.dtype), (B, n, n))
-            _append_finite_rows(eye_b, data.x_l, "xl", n, sign=-1.0)
+            _append_all_rows(eye_b, data.x_l, "xl", n, sign=-1.0)
 
         if G_parts:
             self._Gs = jnp.concatenate(G_parts, axis=1)
@@ -433,29 +456,26 @@ class QpaxBatchedSolver(BatchedQPSolver):
 
     def _collect_result(self) -> BatchedQPResult:
         converged_np = np.asarray(self._last_converged)
-        B = self._data.B
 
         # qpax returns one flat slack (s) and dual (z) vector over the stacked
-        # Gx <= h rows. Walk the row layout from _prepare_data to split them
-        # back into per-bound blocks, scattering each block's kept rows to their
-        # original positions (dropped infinite-bound rows stay 0). The lower
-        # blocks were passed as -Gx <= -h_l / -x <= -x_l, whose nonneg qpax dual
-        # and slack (Gx - h_l, x - x_l) already are the lower-side multiplier and
-        # margin, so no sign flip is applied.
+        # Gx <= h rows. Each side contributes a fixed full_dim block (all rows
+        # kept, infinite-bound rows fed as the inert 0 . x <= 1; see
+        # _prepare_data), so walk the row layout splitting off one full_dim
+        # block per side. The inert rows carry a ~0 multiplier; mask them to
+        # exactly 0 so the reported dual / slack honor the absent-constraint
+        # convention. The lower blocks were passed as -Gx <= -h_l / -x <= -x_l,
+        # whose nonneg qpax dual and slack (Gx - h_l, x - x_l) already are the
+        # lower-side multiplier and margin, so no sign flip is applied.
         z_flat = np.asarray(self._last_zs)   # (B, n_ineq)
         s_flat = np.asarray(self._last_ss)   # (B, n_ineq)
         z_by_base, s_by_base = {}, {}
         col = 0
-        for base, full_dim, mask in self._ineq_layout:
-            n_kept = int(mask.sum())
-            z_full = np.zeros((B, full_dim), dtype=z_flat.dtype)
-            s_full = np.zeros((B, full_dim), dtype=s_flat.dtype)
-            if n_kept > 0:
-                z_full[:, mask] = z_flat[:, col:col + n_kept]
-                s_full[:, mask] = s_flat[:, col:col + n_kept]
-                col += n_kept
-            z_by_base[base] = z_full
-            s_by_base[base] = s_full
+        for base, full_dim, finite in self._ineq_layout:
+            z_block = z_flat[:, col:col + full_dim]
+            s_block = s_flat[:, col:col + full_dim]
+            col += full_dim
+            z_by_base[base] = np.where(finite, z_block, 0.0)
+            s_by_base[base] = np.where(finite, s_block, 0.0)
         assert col == z_flat.shape[1], (
             f"qpax dual/slack split consumed {col} of {z_flat.shape[1]} rows")
 
@@ -589,130 +609,276 @@ class QpthBatchedSolver(BatchedQPSolver):
 
 
 # ======================================================================
-# PIQP
+# PIQP (CPU reference solvers)
 # ======================================================================
 
-class PiqpSparseCpuBatchedSolver(BatchedQPSolver):
-    """PIQP sparse LDLᵀ solver on the CPU, **single-threaded**, looping over
-    the batch sequentially.
+def _build_piqp_problems(data: SparseBatchedQPDataHost) -> list:
+    """Pre-build the per-problem CSC blocks + contiguous vectors PIQP expects.
 
-    This is the reference point for the GPU batched solvers: the same
-    proximal interior-point algorithm cuPIQP implements, but solving the B
-    problems one at a time on one CPU thread. It is *slow* by construction
-    (no batching, no GPU), so only run it at small batch sizes.
+    ``data`` must be a ``SparseBatchedQPDataHost`` so every problem is
+    materialized from the *same* shared sparsity pattern (``to_scipy_csc``).
+    This is essential: PIQP's ``update`` requires each problem to have the
+    structure ``setup`` was built with. Converting dense matrices to CSC
+    independently would give problems with mismatched patterns (numerical
+    zeros differ), which PIQP silently rejects -- returning a wrong solution.
+    Callers normalize dense input with ``data.to_sparse()`` first.
 
-    Threads are pinned to 1 via ``threadpoolctl`` around the setup/solve
-    loops so the comparison is honestly single-threaded regardless of the
-    ambient OpenMP / BLAS thread pool.
+    Returns a length-B list of dicts with keys P, c, A, b, G, h_l, h_u, x_l,
+    x_u (absent blocks left as None). Done once, outside the timed window.
     """
+    def _csc(mat, i):
+        return mat.to_scipy_csc(i) if mat is not None else None
+
+    def _vec(v, i):
+        return np.ascontiguousarray(v[i], dtype=np.float64) if v is not None else None
+
+    probs = []
+    for i in range(data.B):
+        probs.append(dict(
+            P=_csc(data.P, i), c=_vec(data.c, i),
+            A=_csc(data.A, i), b=_vec(data.b, i),
+            G=_csc(data.G, i), h_l=_vec(data.h_l, i), h_u=_vec(data.h_u, i),
+            x_l=_vec(data.x_l, i), x_u=_vec(data.x_u, i),
+        ))
+    return probs
+
+
+def _piqp_native_data(data: BatchedQPData) -> SparseBatchedQPDataHost:
+    """Shared-pattern sparse view of the batch (one master pattern, per-problem
+    values), so all problems are structurally identical for PIQP."""
+    return data.to_sparse() if isinstance(data, DenseBatchedQPDataHost) else data
+
+
+def _build_piqp_dense_problems(data: DenseBatchedQPDataHost) -> list:
+    """Pre-build the per-problem dense blocks + contiguous vectors PIQP's
+    ``DenseSolver`` expects (plain ndarrays, no sparsity pattern). ``data`` must
+    be a ``DenseBatchedQPDataHost``; sparse input is materialized first.
+
+    Returns a length-B list of dicts with keys P, c, A, b, G, h_l, h_u, x_l,
+    x_u (absent blocks left as None). Done once, outside the timed window.
+    """
+    def _arr(v, i):
+        return np.ascontiguousarray(v[i], dtype=np.float64) if v is not None else None
+
+    probs = []
+    for i in range(data.B):
+        probs.append(dict(
+            P=_arr(data.P, i), c=_arr(data.c, i),
+            A=_arr(data.A, i), b=_arr(data.b, i),
+            G=_arr(data.G, i), h_l=_arr(data.h_l, i), h_u=_arr(data.h_u, i),
+            x_l=_arr(data.x_l, i), x_u=_arr(data.x_u, i),
+        ))
+    return probs
+
+
+def _piqp_dense_data(data: BatchedQPData) -> DenseBatchedQPDataHost:
+    """Dense view of the batch for PIQP's DenseSolver (densifies sparse input)."""
+    return data.to_dense() if isinstance(data, SparseBatchedQPDataHost) else data
+
+
+def _alloc_piqp_outputs(data: BatchedQPData) -> dict:
+    """Parent-side result buffers, one row per batch problem; None for any
+    constraint side absent from the input problem."""
+    B, n, m, p = data.B, data.n, data.m, data.p
+    has_gu = data.G is not None and data.h_u is not None
+    has_gl = data.G is not None and data.h_l is not None
+    z = lambda w: np.zeros((B, w), dtype=np.float64)
+    return dict(
+        x=z(n), status=np.zeros(B, dtype=np.int64), iters=np.zeros(B, dtype=np.int64),
+        y=z(p) if p > 0 else None,
+        z_u=z(m) if has_gu else None, z_l=z(m) if has_gl else None,
+        z_xu=z(n) if data.x_u is not None else None,
+        z_xl=z(n) if data.x_l is not None else None,
+        s_u=z(m) if has_gu else None, s_l=z(m) if has_gl else None,
+        s_xu=z(n) if data.x_u is not None else None,
+        s_xl=z(n) if data.x_l is not None else None,
+    )
+
+
+def _piqp_result(name: str, data: BatchedQPData, out: dict) -> BatchedQPResult:
+    """Build a BatchedQPResult from the filled output buffers (shared by the
+    sequential and parallel PIQP solvers)."""
+    import piqp
+    B = data.B
+    statuses = out["status"]
+    optimal_statuses = {int(piqp.PIQP_SOLVED)}
+    terminal_statuses = {
+        int(piqp.PIQP_SOLVED),
+        int(piqp.PIQP_PRIMAL_INFEASIBLE),
+        int(piqp.PIQP_DUAL_INFEASIBLE),
+    }
+    idx_nonoptimal = [i for i in range(B) if int(statuses[i]) not in optimal_statuses]
+    idx_unterminated = [i for i in range(B) if int(statuses[i]) not in terminal_statuses]
+    return BatchedQPResult(
+        x=out["x"],
+        setup_time_ms=0, solve_time_ms=0, solve_times_all=[],
+        n_optimal=B - len(idx_nonoptimal), n_terminated=B - len(idx_unterminated),
+        total=B,
+        solver_name=name,
+        index_nonoptimal=idx_nonoptimal,
+        index_unterminated=idx_unterminated,
+        n_iter_max=int(out["iters"].max()) if B > 0 else -1,
+        y=out["y"],
+        z_u=out["z_u"], z_l=out["z_l"], z_xu=out["z_xu"], z_xl=out["z_xl"],
+        s_u=out["s_u"], s_l=out["s_l"], s_xu=out["s_xu"], s_xl=out["s_xl"],
+    )
+
+
+def _contiguous_chunks(B: int, k: int) -> list:
+    """Split ``range(B)`` into ``k`` contiguous, approximately equal,
+    non-empty ``(start, stop)`` ranges (requires ``1 <= k <= B``)."""
+    base, rem = divmod(B, k)
+    chunks, s = [], 0
+    for j in range(k):
+        e = s + base + (1 if j < rem else 0)
+        chunks.append((s, e))
+        s = e
+    return chunks
+
+
+class PiqpCpuBatchedSolverBase(BatchedQPSolver):
+    """Shared machinery for the multiprocess PIQP CPU baselines.
+
+    The batch is split into ``num_workers`` contiguous chunks, one assigned
+    permanently to each worker process. Every worker holds one PIQP solver
+    (pinned to a single native thread via ``threadpool_limits(1)``) and solves
+    its fixed chunk on each ``solve()``; the chunk data is shipped once at
+    setup, not re-serialized per solve. Processes use the ``spawn`` start method
+    so the parent's CUDA context is never duplicated.
+
+    It reports the wall time of N cores working in parallel, set by the slowest
+    worker. Each worker warm-starts within its own chunk, so per-problem
+    iteration counts depend on ``num_workers`` even though the solutions do not.
+
+    Subclasses set ``_SOLVER_KIND`` ("sparse"/"dense", selecting PIQP's backend)
+    and implement ``_build_problems`` (the per-problem blocks in that backend's
+    matrix form).
+    """
+
+    _SOLVER_KIND: str = None
+
+    def __init__(self, tol_abs: float = 1e-6, max_iter: int = 300,
+                 dtype: str = "float64", num_workers: int = None):
+        super().__init__(tol_abs=tol_abs, max_iter=max_iter, dtype=dtype)
+        self.num_workers = num_workers
+        self._procs = []
+        self._conns = []
+
+    def _build_problems(self, data: BatchedQPData) -> list:
+        raise NotImplementedError
+
+    def _prepare_data(self, data: BatchedQPData) -> None:
+        if not _PIQP_AVAILABLE:
+            raise ImportError("piqp is required for the PIQP CPU solvers")
+        self._data = data
+        self._probs = self._build_problems(data)
+        requested = self.num_workers or (os.cpu_count() or 1)
+        self._workers = max(1, min(requested, data.B, os.cpu_count() or 1))
+        self._chunks = _contiguous_chunks(data.B, self._workers)
+
+    def setup(self) -> None:
+        import multiprocessing as mp
+        from piqp_parallel_worker import piqp_worker
+
+        ctx = mp.get_context("spawn")
+        settings = dict(eps_abs=self.tol_abs, max_iter=self.max_iter,
+                        solver_kind=self._SOLVER_KIND)
+        self._out = _alloc_piqp_outputs(self._data)
+
+        # One persistent worker per fixed chunk, talking over a duplex pipe.
+        self._procs, self._conns = [], []
+        for (s, e) in self._chunks:
+            parent_conn, child_conn = ctx.Pipe()
+            proc = ctx.Process(target=piqp_worker,
+                               args=(child_conn, self._probs[s:e], settings),
+                               daemon=True)
+            proc.start()
+            child_conn.close()   # parent keeps only its end; EOF if worker dies
+            self._procs.append(proc)
+            self._conns.append(parent_conn)
+
+        for k in range(len(self._conns)):
+            self._recv(k)        # each worker reports "ready" once its solver is built
+
+    def _recv(self, k):
+        """Receive one message from worker k, raising if it errored or died.
+
+        A blocking receive is enough: if the worker dies (e.g. a native PIQP
+        crash) its end of the pipe closes, so ``recv`` raises ``EOFError``
+        rather than hanging.
+        """
+        conn, proc = self._conns[k], self._procs[k]
+        try:
+            tag, payload = conn.recv()
+        except EOFError:
+            proc.join(timeout=1)
+            raise RuntimeError(
+                f"PIQP worker {k} died (exitcode={proc.exitcode}) "
+                f"without sending a result")
+        if tag == "error":
+            raise RuntimeError(f"PIQP worker {k} failed:\n{payload}")
+        return payload
+
+    def solve(self) -> None:
+        # Dispatch "solve" to every worker, then collect each chunk result.
+        # Dispatch, the workers' solves, result IPC and this barrier are all
+        # timed; process creation (setup) is not.
+        for conn in self._conns:
+            conn.send("solve")
+        out = self._out
+        for k, (s, e) in enumerate(self._chunks):
+            for key, block in self._recv(k).items():
+                out[key][s:e] = block
+
+    def _collect_result(self) -> BatchedQPResult:
+        return _piqp_result(self.name, self._data, self._out)
+
+    def teardown(self) -> None:
+        for conn in self._conns:
+            try:
+                conn.send("shutdown")
+            except Exception:
+                pass
+        for proc in self._procs:
+            proc.join(timeout=5)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=2)
+        for conn in self._conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._procs, self._conns = [], []
+
+
+class PiqpSparseCpuBatchedSolver(PiqpCpuBatchedSolverBase):
+    """Multiprocess PIQP **sparse** LDLT CPU baseline. Problems are materialized
+    from one shared sparsity pattern so PIQP's ``update`` accepts them."""
+
+    _SOLVER_KIND = "sparse"
 
     @property
     def name(self) -> str:
-        return "piqp-cpu"
+        return "piqp-sparse"
 
-    def _prepare_data(self, data: SparseBatchedQPDataHost) -> None:
-        if not _PIQP_AVAILABLE:
-            raise ImportError("piqp is required for PiqpSparseCpuBatchedSolver")
-        self._data = data
-        B = data.B
+    def _build_problems(self, data: BatchedQPData) -> list:
+        return _build_piqp_problems(_piqp_native_data(data))
 
-        def _csc(arr_i):
-            return sp_cpu.csc_matrix(arr_i) if arr_i is not None else None
 
-        # Pre-build per-problem CSC blocks + vectors (NOT timed).
-        self._probs = []
-        for i in range(B):
-            self._probs.append(dict(
-                P=sp_cpu.csc_matrix(data.P[i]),
-                c=np.ascontiguousarray(data.c[i]),
-                A=_csc(data.A[i]) if data.A is not None else None,
-                b=np.ascontiguousarray(data.b[i]) if data.b is not None else None,
-                G=_csc(data.G[i]) if data.G is not None else None,
-                h_l=np.ascontiguousarray(data.h_l[i]) if data.h_l is not None else None,
-                h_u=np.ascontiguousarray(data.h_u[i]) if data.h_u is not None else None,
-                x_l=np.ascontiguousarray(data.x_l[i]) if data.x_l is not None else None,
-                x_u=np.ascontiguousarray(data.x_u[i]) if data.x_u is not None else None,
-            ))
+class PiqpDenseCpuBatchedSolver(PiqpCpuBatchedSolverBase):
+    """Multiprocess PIQP **dense** CPU baseline -- same machinery as the sparse
+    variant but using PIQP's ``DenseSolver`` with dense per-problem matrices.
+    Provided for comparison against the sparse path."""
 
-    def setup(self) -> None:
-        import piqp
-        from threadpoolctl import threadpool_limits
-        data = self._data
-        B, n, m, p = data.B, data.n, data.m, data.p
-        self._xs = np.zeros((B, n), dtype=np.float64)
-        self._statuses = np.zeros(B, dtype=np.int64)
-        self._iters = np.zeros(B, dtype=np.int64)
-        has_gu = data.G is not None and data.h_u is not None
-        has_gl = data.G is not None and data.h_l is not None
-        self._y    = np.zeros((B, p), dtype=np.float64) if p > 0 else None
-        self._z_u  = np.zeros((B, m), dtype=np.float64) if has_gu else None
-        self._z_l  = np.zeros((B, m), dtype=np.float64) if has_gl else None
-        self._z_xu = np.zeros((B, n), dtype=np.float64) if data.x_u is not None else None
-        self._z_xl = np.zeros((B, n), dtype=np.float64) if data.x_l is not None else None
-        self._s_u  = np.zeros((B, m), dtype=np.float64) if has_gu else None
-        self._s_l  = np.zeros((B, m), dtype=np.float64) if has_gl else None
-        self._s_xu = np.zeros((B, n), dtype=np.float64) if data.x_u is not None else None
-        self._s_xl = np.zeros((B, n), dtype=np.float64) if data.x_l is not None else None
-        p0 = self._probs[0]
-        with threadpool_limits(limits=1):
-            solver = piqp.SparseSolver()
-            solver.settings.verbose = False
-            solver.settings.eps_abs = self.tol_abs
-            solver.settings.max_iter = self.max_iter
-            solver.setup(P=p0["P"], c=p0["c"],
-                    A=p0["A"], b=p0["b"],
-                    G=p0["G"], h_l=p0["h_l"], h_u=p0["h_u"],
-                    x_l=p0["x_l"], x_u=p0["x_u"])
-            self._solver = solver
+    _SOLVER_KIND = "dense"
 
-    def solve(self) -> None:
-        from threadpoolctl import threadpool_limits
-        n = self._data.n
-        with threadpool_limits(limits=1):
-            for i, prob in enumerate(self._probs):
-                self._solver.update(P=prob["P"], c=prob["c"],
-                         A=prob["A"], b=prob["b"],
-                         G=prob["G"], h_l=prob["h_l"], h_u=prob["h_u"],
-                         x_l=prob["x_l"], x_u=prob["x_u"])
-                self._solver.solve()
-                result = self._solver.result
-                self._xs[i] = np.asarray(result.x, dtype=np.float64).reshape(n)
-                self._statuses[i] = int(result.info.status)
-                self._iters[i] = int(result.info.iter)
-                if self._y    is not None: self._y[i]    = result.y
-                if self._z_u  is not None: self._z_u[i]  = result.z_u
-                if self._z_l  is not None: self._z_l[i]  = result.z_l
-                if self._z_xu is not None: self._z_xu[i] = result.z_bu
-                if self._z_xl is not None: self._z_xl[i] = result.z_bl
-                if self._s_u  is not None: self._s_u[i]  = result.s_u
-                if self._s_l  is not None: self._s_l[i]  = result.s_l
-                if self._s_xu is not None: self._s_xu[i] = result.s_bu
-                if self._s_xl is not None: self._s_xl[i] = result.s_bl
+    @property
+    def name(self) -> str:
+        return "piqp-dense"
 
-    def _collect_result(self) -> BatchedQPResult:
-        import piqp
-        B = self._data.B
-        statuses = self._statuses
-        optimal_statuses = {int(piqp.PIQP_SOLVED)}
-        terminal_statuses = {
-            int(piqp.PIQP_SOLVED),
-            int(piqp.PIQP_PRIMAL_INFEASIBLE),
-            int(piqp.PIQP_DUAL_INFEASIBLE),
-        }
-        idx_nonoptimal = [i for i in range(B) if int(statuses[i]) not in optimal_statuses]
-        idx_unterminated = [i for i in range(B) if int(statuses[i]) not in terminal_statuses]
-        return BatchedQPResult(
-            x=self._xs,
-            setup_time_ms=0, solve_time_ms=0, solve_times_all=[],
-            n_optimal=B - len(idx_nonoptimal), n_terminated=B - len(idx_unterminated), total=B,
-            solver_name=self.name,
-            index_nonoptimal=idx_nonoptimal,
-            index_unterminated=idx_unterminated,
-            n_iter_max=int(self._iters.max()) if B > 0 else -1,
-            y=self._y,
-            z_u=self._z_u, z_l=self._z_l, z_xu=self._z_xu, z_xl=self._z_xl,
-            s_u=self._s_u, s_l=self._s_l, s_xu=self._s_xu, s_xl=self._s_xl,
-        )
+    def _build_problems(self, data: BatchedQPData) -> list:
+        return _build_piqp_dense_problems(_piqp_dense_data(data))
 
 
 # ======================================================================
@@ -873,12 +1039,12 @@ class MoreauTorchBatchedSolver(BatchedQPSolver):
 
         cones = moreau.Cones(num_zero_cones=self._num_zero, num_nonneg_cones=self._num_nonneg)
         ipm_settings = moreau.IPMSettings(
-            direct_solve_method="cudss",  # NOTE: if not set it to cudss, maybe it switches to CPU when batch size is small?
+            direct_solve_method="cudss",
             tol_feas=self.tol_abs,
-            cudss_ir_steps=0,  # NOTE: the default IR step is 2
+            cudss_ir_steps=0,
             )
         settings = moreau.Settings(
-            batch_size=B,  # NOTE: passing the batch_size seems to enhance the Moreau's perform a lot!
+            batch_size=B,
             max_iter=self.max_iter,
             enable_grad=False,
             ipm_settings=ipm_settings,
@@ -930,87 +1096,6 @@ class MoreauTorchBatchedSolver(BatchedQPSolver):
             solver_name=self.name,
             index_nonoptimal=idx_nonoptimal, index_unterminated=idx_unterminated,
             n_iter_max=int(np.max(self._solver.info.iterations)),
-            **duals,
-        )
-
-
-class MoreauTorchHackedBatchedSolver(MoreauTorchBatchedSolver):
-    """Same problem encoding as ``MoreauTorchBatchedSolver``, but bypasses
-    moreau's public ``Solver.solve()`` wrapper and calls the underlying
-    autograd ``_SolveFunction.apply`` directly.
-
-    Why: ``Solver.solve()`` does ``[_normalize_status(int(st)) for st in
-    cached['status']]`` (moreau/torch/__init__.py:752) on every call to
-    populate ``self._info.status``. With batch size B that's B element-wise
-    D2H syncs inside the timed window. Calling ``_SolveFunction.apply``
-    directly skips that loop; we read the device-resident status array
-    once in ``_collect_result()`` via a single bulk D2H.
-
-    Reaches into moreau's private API — may break across moreau versions.
-    """
-
-    @property
-    def name(self) -> str:
-        return "moreau-torch-hacked"
-
-    @nvtx.annotate("moreau-torch-hacked::setup", color=SOLVER_COLORS["moreau-torch-hacked"])
-    def setup(self) -> None:
-        super().setup()
-        # Run moreau's internal P/A setup once so ``_solver._P_values`` and
-        # ``_solver._A_values`` are populated for the bypass path. The
-        # public ``Solver.solve()`` calls this on every solve, but with
-        # unchanged P/A values it's a cached no-op after the first run.
-        self._solver.setup(self._P_vals, self._A_vals)
-
-    @nvtx.annotate("moreau-torch-hacked::solve", color=SOLVER_COLORS["moreau-torch-hacked"])
-    def solve(self) -> None:
-        from moreau.torch import _SolveFunction
-        with torch.no_grad():
-            x, z, s = _SolveFunction.apply(
-                self._solver, self._q, self._b,
-                self._solver._P_values, self._solver._A_values,
-            )
-        self._last_x = x
-        self._last_z = z
-        self._last_s = s
-        torch.cuda.synchronize()
-
-    def _collect_result(self) -> BatchedQPResult:
-        import moreau
-        optimal_statuses = {
-            moreau.SolverStatus.Solved,
-            moreau.SolverStatus.AlmostSolved,
-        }
-        terminal_statuses = {
-            *optimal_statuses,
-            moreau.SolverStatus.PrimalInfeasible,
-            moreau.SolverStatus.DualInfeasible,
-            moreau.SolverStatus.AlmostPrimalInfeasible,
-            moreau.SolverStatus.AlmostDualInfeasible,
-        }
-        from moreau.torch import _normalize_status
-        cached = self._solver._last_result
-        status_dev = cached['status']
-        status_np = status_dev.cpu().numpy() if hasattr(status_dev, 'cpu') \
-                    else np.asarray(status_dev)
-        statuses = [_normalize_status(int(s)) for s in status_np]
-        idx_nonoptimal = [i for i, s in enumerate(statuses) if s not in optimal_statuses]
-        idx_unterminated = [i for i, s in enumerate(statuses) if s not in terminal_statuses]
-
-        iters = cached['iterations']
-        iters_np = iters.cpu().numpy() if hasattr(iters, 'cpu') else np.asarray(iters)
-
-        duals = _moreau_split_duals(self._data,
-                                    self._last_z.cpu().numpy(),
-                                    self._last_s.cpu().numpy())
-        return BatchedQPResult(
-            x=self._last_x.cpu().numpy(),
-            setup_time_ms=0, solve_time_ms=0, solve_times_all=[],
-            n_optimal=len(statuses) - len(idx_nonoptimal),
-            n_terminated=len(statuses) - len(idx_unterminated), total=self._data.B,
-            solver_name=self.name,
-            index_nonoptimal=idx_nonoptimal, index_unterminated=idx_unterminated,
-            n_iter_max=int(iters_np.max()),
             **duals,
         )
 

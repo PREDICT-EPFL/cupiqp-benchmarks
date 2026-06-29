@@ -26,14 +26,29 @@ PYTHON="${PYTHON:-python}"
 # Default n_inequalities is 5*n (>= 2*n needed for each polytope to be bounded
 # with high probability).
 CONFIGS=(
-    "5   25 | 16 32 64 128 256 512 1024 2048"
-    "10  50 | 16 32 64 128 256 512 1024 2048"
-    "20 100 | 16 32 64 128 256 512 1024 2048"
-    "40 200 | 16 32 64 128 256 512 1024 2048"
+    # "5   25 | 16 32 64 128 256 512 1024 2048"
+    # "10  50 | 16 32 64 128 256 512 1024 2048"
+    # "20 100 | 16 32 64 128 256 512 1024 2048"
+    # "40 200 | 16 32 64 128 256 512 1024 2048"
+    # "80 400 | 16 32 64 128 256 512 1024 2048"
+    "10  20 | 16 32 64 128 256 512 1024 2048"
+    "20  40 | 16 32 64 128 256 512 1024 2048"
+    "40  80 | 16 32 64 128 256 512 1024 2048"
+    "80 160 | 16 32 64 128 256 512 1024 2048"
 )
 # ---------------------------------------------
 
 SEED="${SEED:-10}"
+TOL="${TOL:-1e-6}"
+MAX_ITER="${MAX_ITER:-50}"
+CPU_SOLVER_CORES="${CPU_SOLVER_CORES:-8}"
+
+# Density of the random constraint matrix A (fraction of nonzero entries, in
+# (0, 1]). 1 = fully dense (default); lower values sparsify A. Override with
+# e.g. DENSITY=0.2 ./run_benchmarks_illcond.sh
+DENSITY="${DENSITY:-0.2}"
+# Density as an integer percent for the output filename (e.g. 0.5 -> 50).
+DENSITY_PCT=$(awk "BEGIN{printf \"%.0f\", $DENSITY * 100}")
 
 # Detect --no-plot among the forwarded args so we can skip the plot step
 # without passing the (now-unknown) flag to benchmark_projection.py.
@@ -62,8 +77,8 @@ for cfg in "${CONFIGS[@]}"; do
     batch_min="${batch_arr[0]}"
     batch_max="${batch_arr[-1]}"
 
-    tag=$(printf "cfg%02d_n%s_l%s_B%s-%s" \
-        "$idx" "$n" "$n_inequalities" "$batch_min" "$batch_max")
+    tag=$(printf "cfg%02d_n%s_l%s_d%02d_B%s-%s" \
+        "$idx" "$n" "$n_inequalities" "$DENSITY_PCT" "$batch_min" "$batch_max")
     out_json="${RESULTS_DIR}/${tag}.json"
     out_log="${RESULTS_DIR}/${tag}.log"
 
@@ -75,6 +90,7 @@ for cfg in "${CONFIGS[@]}"; do
         echo "==============================================================="
         echo "  [${idx}] n=${n}, n_inequalities=${n_inequalities}"
         echo "  Batch sizes: ${batch_part}"
+        echo "  Density:     ${DENSITY}"
         echo "  Output:      ${out_json}"
         echo "==============================================================="
 
@@ -82,7 +98,11 @@ for cfg in "${CONFIGS[@]}"; do
             --n "$n" \
             --n-inequalities "$n_inequalities" \
             --seed "$SEED" \
+            --tol "$TOL" \
+            --max-iter "$MAX_ITER" \
+            --piqp-workers "$CPU_SOLVER_CORES" \
             --batch-sizes $batch_part \
+            --density "$DENSITY" \
             --save "$out_json" \
             "${forwarded[@]}"
 

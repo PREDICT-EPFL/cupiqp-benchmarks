@@ -20,6 +20,8 @@ SOLVER_NAMES = [
     "qpax",
     "moreau-torch",
     # "qpth",  # retained in style tables for historical results
+    "piqp-dense",
+    "piqp-sparse",
 ]
 
 _PLOT_COLORS = {
@@ -30,6 +32,13 @@ _PLOT_COLORS = {
     "qpth":              "lightgray",
     "moreau-torch":      "darkgray",
     "moreau-jax":        "dimgray",
+    # Block-diagonal mega-QP baselines (match the single-scale plot palette).
+    "cuclarabel":        "#ff7f0e",   # orange
+    "qoco-gpu":          "#bcbd22",   # olive
+    # PIQP shares cuPIQP's dense=blue / sparse=red convention, but lighter
+    # shades so it stays visually distinct from the cuPIQP curves.
+    "piqp-sparse":       "#f4512d",   # lighter red (cf. cuPIQP-sparse #d62728)
+    "piqp-dense":        "#56b4e9",   # lighter blue (cf. cuPIQP-dense #1f77b4)
 }
 
 _ALPHA = 1.0
@@ -40,6 +49,10 @@ _PLOT_MARKERS = {
     "qpth":          "^",
     "moreau-torch":  "D",
     "moreau-jax":    "*",
+    "cuclarabel":    "v",
+    "qoco-gpu":      "<",
+    "piqp-sparse":   "X",
+    "piqp-dense":    "x",
 }
 
 

@@ -61,7 +61,21 @@ class UniformBatchedCsrMatrixHost:
         out = np.zeros((self.batch_size, m, n), dtype=self.values.dtype)
         out[:, rows, cols] = self.values
         return out
-    
+
+    def to_scipy_csc(self, i: int) -> sp.csc_matrix:
+        """Materialize batch element ``i`` as a scipy CSC matrix.
+
+        The shared structural pattern (``indptr`` / ``indices``) is combined
+        with this element's value row ``values[i]`` and converted to CSC, the
+        layout PIQP's sparse solver expects. Because every element shares this
+        one pattern, the per-problem matrices PIQP's ``update`` sees are
+        structurally identical -- which is exactly what ``update`` requires.
+        """
+        csr = sp.csr_matrix(
+            (self.values[i], self.indices, self.indptr), shape=self.shape,
+        )
+        return csr.tocsc()
+
     def to_cupiqp_sparse_format(self):
         import cupy as cp
         from cupiqp import UniformBatchedCsrMatrix
