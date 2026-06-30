@@ -114,15 +114,13 @@ class ChainMassOCPProblem(QPProblem, OCPProblem):
             P_D_np[k, :nx, :nx] = system.Q
             P_D_np[k, nx:, nx:] = system.R + (system.R_diff if self.use_u_diff_cost else 0)
         P_D_np[N, :nx, :nx] = system.P  # terminal cost
-        # Multistage block containers always carry a leading B axis; for a
-        # single-QP example we add B=1 here.
-        P.diag_blocks.data = wp.from_numpy(P_D_np[None], dtype=wp.float64, device="cuda")
+        P.D = wp.from_numpy(P_D_np[None], dtype=wp.float64, device="cuda")
 
         P_E_np = np.zeros((N_blk - 1, bs, bs))
         if self.use_u_diff_cost:
             for k in range(N - 1):
                 P_E_np[k, nx:, nx:] = -system.R_diff
-        P.off_diag_blocks_lower.data = wp.from_numpy(P_E_np[None], dtype=wp.float64, device="cuda")
+        P.E = wp.from_numpy(P_E_np[None], dtype=wp.float64, device="cuda")
 
         # ===================== c (linear cost = 0) =====================
         c = BlockVec(num_blocks=N_blk, rows=bs)

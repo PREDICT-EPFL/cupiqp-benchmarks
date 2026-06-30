@@ -1546,7 +1546,7 @@ class CupiqpSolverMixin(SingleQPSolver):
 
 
 class CupiqpSparseSolver(CupiqpSolverMixin):
-    _solver_cls_name = "SparseLargeProblemSolver"
+    _solver_cls_name = "SparseSolver"
     _matrices_are_sparse = True
 
     @property
@@ -1555,7 +1555,7 @@ class CupiqpSparseSolver(CupiqpSolverMixin):
 
 
 class CupiqpDenseSolver(CupiqpSolverMixin):
-    _solver_cls_name = "DenseLargeProblemSolver"
+    _solver_cls_name = "DenseSolver"
     _matrices_are_sparse = False
 
     @property
@@ -1575,7 +1575,7 @@ class CupiqpMultistageSolver(CupiqpSolverMixin):
     ``ocp``, ``_prepare_data`` raises ``ValueError`` and the benchmark
     records a clean FAILED entry rather than crashing.
     """
-    _solver_cls_name = "MultistageLargeProblemSolver"
+    _solver_cls_name = "MultistageSolver"
     _matrices_are_sparse = False   # unused: we override _prepare_data
 
     @property
