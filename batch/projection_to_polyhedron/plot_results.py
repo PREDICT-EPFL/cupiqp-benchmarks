@@ -14,6 +14,13 @@ from pathlib import Path
 import numpy as np
 
 
+# Hardcoded override for the "Max iterations" y-axis break. Set by hand:
+#   None  -> auto-decide (break only when the data/cap warrant it)
+#   True  -> always break the iter axis into two bands
+#   False -> never break; use a single iter axis
+FORCE_ITER_BREAK = False
+
+
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
@@ -32,13 +39,10 @@ _PLOT_COLORS = {
     "qpth":              "lightgray",
     "moreau-torch":      "darkgray",
     "moreau-jax":        "dimgray",
-    # Block-diagonal mega-QP baselines (match the single-scale plot palette).
-    "cuclarabel":        "#ff7f0e",   # orange
-    "qoco-gpu":          "#bcbd22",   # olive
-    # PIQP shares cuPIQP's dense=blue / sparse=red convention, but lighter
-    # shades so it stays visually distinct from the cuPIQP curves.
-    "piqp-sparse":       "#f4512d",   # lighter red (cf. cuPIQP-sparse #d62728)
-    "piqp-dense":        "#56b4e9",   # lighter blue (cf. cuPIQP-dense #1f77b4)
+    "cuclarabel":        "orange",   # orange
+    "qoco-gpu":          "olivedrab",   # olive
+    "piqp-sparse":       "darkred",
+    "piqp-dense":        "navy",
 }
 
 _ALPHA = 1.0
@@ -50,9 +54,9 @@ _PLOT_MARKERS = {
     "moreau-torch":  "D",
     "moreau-jax":    "*",
     "cuclarabel":    "v",
-    "qoco-gpu":      "<",
-    "piqp-sparse":   "X",
-    "piqp-dense":    "x",
+    "qoco-gpu":      "X",
+    "piqp-sparse":   "<",
+    "piqp-dense":    ">",
 }
 
 
@@ -87,12 +91,6 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         extra += rf", $\kappa\!=\!10^{{{int(np.log10(kappa))}}}$"
     if F > 0.0:
         extra += rf", $F\!=\!{F:g}$"
-    title = (
-        rf"Polyhedron Projection: $n\!=\!{params['n']}$, "
-        rf"$\ell\!=\!{n_ineq}$ inequalities, "
-        rf"$\epsilon\!=\!10^{{{int(np.log10(params['tol']))}}}$"
-        + extra
-    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -103,6 +101,15 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         if name in results
         and not np.all(np.isnan(np.array(results[name]["solve_median"])))
     ]
+
+    # Assign colors straight from matplotlib's default cycle, in plot order,
+    # over only the solvers actually plotted -- a solver that is not plotted
+    # consumes no color slot.
+    _default_cycle = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    _color_map = {
+        name: _default_cycle[i % len(_default_cycle)]
+        for i, name in enumerate(active_solvers)
+    }
     n_solvers = max(len(active_solvers), 1)
     n_groups = len(batch_sizes)
     bar_width = 0.8 / n_solvers              # leave 0.2 inter-group gap
@@ -142,6 +149,10 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         iter_max_data > BREAK_THRESHOLD
         or iter_cap > 2.0 * max(iter_max_data, float(NORMAL_ITER_CAP))
     )
+    # Hardcoded override (see FORCE_ITER_BREAK at module top): True/False wins
+    # over the auto-decision; None keeps the auto-decision above.
+    if FORCE_ITER_BREAK is not None:
+        iter_break = FORCE_ITER_BREAK
 
     if iter_break:
         # Lower band tightly fits the "normal" cluster (anything <= NORMAL_ITER_CAP).
@@ -172,7 +183,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         )
         hi_top = hi_bottom = None
 
-    fig_w = max(6.0, min(12.0, 1.2 * n_groups + 2.0)) + 2.2
+    fig_w = max(8.0, min(16.0, 1.8 * n_groups + 3.0))  # CONTROL THE FIGURE WIDTH
 
     if iter_break:
         height_ratios = [1.4, 0.40, 0.60]
@@ -220,17 +231,34 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         ax_time.bar(
             positions, median, bar_width,
             yerr=np.where(np.isfinite(stderr), np.abs(stderr), 0.0),
-            color=_PLOT_COLORS.get(name, "k"),
+            color=_color_map.get(name, "k"),
             label=name,
             error_kw=_err_kw,
             **_bar_kw,
         )
     ax_time.set_ylabel(r"Solve time (ms)")
     ax_time.set_yscale("log")
-    ax_time.legend(
+    # Add headroom at the top so the two-row legend clears the tallest bars.
+    _y_lo, _y_hi = ax_time.get_ylim()
+    ax_time.set_ylim(_y_lo, _y_hi * 8.0)
+    # Legend inside the top-left in two compact rows (the bars leave the
+    # upper-left corner free on the log axis), rather than wasting the whole
+    # right margin. ncol is half the solver count (rounded up) so the entries
+    # wrap to two rows.
+    _legend_ncol = max(1, (n_solvers + 1) // 2)
+    _leg = ax_time.legend(
         loc="upper left",
-        frameon=False,
+        ncol=_legend_ncol,
+        frameon=True,
+        fontsize=14,
+        columnspacing=1.0,
+        handletextpad=0.4,
+        borderaxespad=0.3,
     )
+    # Opaque white background so the legend reads cleanly over the gridlines.
+    _leg.get_frame().set_facecolor("white")
+    _leg.get_frame().set_edgecolor("none")
+    _leg.get_frame().set_alpha(1.0)
     ax_time.grid(True, axis="y", which="major", alpha=0.5)
     ax_time.grid(True, axis="y", which="minor", alpha=0.2)
     ax_time.set_axisbelow(True)
@@ -254,7 +282,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         for ax in iter_axes:
             ax.scatter(
                 positions, iters_plot,
-                color=_PLOT_COLORS.get(name, "k"),
+                color=_color_map.get(name, "k"),
                 marker=_PLOT_MARKERS.get(name, "o"),
                 edgecolor="white",
                 linewidth=0.6,
@@ -306,7 +334,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
 
     # ---- Figure 2: throughput line plot (unchanged style) -------------
     fig2, ax2 = plt.subplots(figsize=(6.0, 4.0))
-    fig2.suptitle(title, fontsize=13)
+    # fig2.suptitle(title, fontsize=13)
 
     B = np.array(batch_sizes)
     for name in results:
@@ -316,16 +344,20 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
             continue
         ax2.errorbar(
             B, tp, yerr=tp_se,
-            color=_PLOT_COLORS.get(name, "k"),
+            color=_color_map.get(name, "k"),
             marker=_PLOT_MARKERS.get(name, "o"),
             linewidth=1.5, markersize=5, capsize=2, label=name,
         )
     ax2.set_xlabel(r"Batch size $B$")
-    ax2.set_ylabel(r"Throughput (projections/s)")
-    ax2.set_title(r"Solve Throughput")
+    ax2.set_ylabel(r"Throughput (QPs/s)")
     ax2.set_xscale("log")
     ax2.set_yscale("log")
-    ax2.legend(framealpha=0.9)
+    ax2.legend(
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        borderaxespad=0.0,
+        frameon=False,
+    )
     ax2.grid(True, which="major", alpha=0.5)
     ax2.grid(True, which="minor", alpha=0.2)
 

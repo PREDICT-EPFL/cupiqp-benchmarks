@@ -109,7 +109,17 @@ class SingleQPData:
 
 @dataclass
 class SingleQPResult:
-    """Unified result from a single QP solve."""
+    """Unified result from a single QP solve.
+
+    The optional dual fields (``y``, ``lam``, ``mu``) carry the solver's
+    multipliers mapped into the canonical convention used by
+    :func:`kkt.kkt_residuals` (stationarity ``P x + c + A^T y + G^T lam +
+    mu = 0``, with ``lam``/``mu`` signed: positive when an upper bound is
+    active, negative when a lower bound is active). Solvers that expose
+    duals fill them so the benchmark can verify the KKT conditions; those
+    that don't leave them ``None`` and only the primal-feasibility check
+    runs.
+    """
     x: np.ndarray
     setup_time_ms: float = 0.0
     solve_time_ms: float = 0.0
@@ -120,6 +130,9 @@ class SingleQPResult:
     status: str = ''
     solver_name: str = ''
     device: str = 'cpu'
+    y: Optional[np.ndarray] = None      # equality multipliers, length p
+    lam: Optional[np.ndarray] = None    # signed inequality multipliers, length m
+    mu: Optional[np.ndarray] = None     # signed bound multipliers, length n
 
     @property
     def solve_time_std(self) -> float:
@@ -259,6 +272,200 @@ def _stack_box_constraints(data: SingleQPData):
     return A_stack, l, u
 
 
+def _stack_segment_sizes(data: SingleQPData):
+    """Row counts of the ``[A_eq; G; I_box]`` stack from
+    :func:`_stack_box_constraints`.
+
+    Returns ``(p, m, n_box)``: the number of equality, inequality, and box
+    rows. ``n_box`` is 0 when the problem has no variable bounds. Used to
+    slice a single stacked dual vector back into ``(y, lam, mu)``.
+    """
+    n_box = data.n if (data.x_l is not None or data.x_u is not None) else 0
+    return data.p, data.m, n_box
+
+
+def _split_stacked_dual(y_stack, p, m, n_box):
+    """Split an OSQP/QPALM stacked dual ``[eq; ineq; box]`` into the
+    canonical ``(y, lam, mu)``. A zero-length segment becomes ``None``.
+
+    The stacked multiplier already carries the canonical sign (positive
+    when an upper bound is active), so no sign change is needed.
+    """
+    if y_stack is None:
+        return None, None, None
+    y_stack = np.asarray(y_stack, dtype=np.float64).ravel()
+    y = y_stack[:p] if p else None
+    lam = y_stack[p:p + m] if m else None
+    mu = y_stack[p + m:p + m + n_box] if n_box else None
+    return y, lam, mu
+
+
+def _as_dual(v):
+    """Coerce a multiplier vector to a flat float array, or None.
+
+    ``None`` and empty vectors both map to ``None`` so an absent
+    constraint block contributes nothing to the KKT check.
+    """
+    if v is None:
+        return None
+    v = np.asarray(v, dtype=np.float64).ravel()
+    return v if v.size else None
+
+
+def _diff_dual(upper, lower):
+    """Signed two-sided multiplier ``upper - lower`` (positive when the
+    upper bound is active).
+
+    Used by solvers that report separate non-negative multipliers for the
+    upper and lower side of a two-sided constraint. Returns ``None`` if
+    both sides are absent or the two sides have mismatched lengths.
+    """
+    u, l = _as_dual(upper), _as_dual(lower)
+    if u is None and l is None:
+        return None
+    if u is None:
+        return -l
+    if l is None:
+        return u
+    if u.size != l.size:
+        return None
+    return u - l
+
+
+def _scatter_two_sided(length, up_vals, up_mask, lo_vals, lo_mask):
+    """Assemble a signed multiplier of ``length`` from one-sided
+    non-negative multipliers.
+
+    Some solvers (cuPIQP) report a multiplier only for the rows/variables
+    whose bound is finite, dropping the +/-inf ones. ``up_vals`` /
+    ``lo_vals`` are those upper / lower multipliers; ``up_mask`` /
+    ``lo_mask`` are the boolean finite-bound masks that say where they land.
+    A side whose multiplier is already full-length is scattered as-is.
+    Returns ``(vec, ok)`` where ``ok`` is False if a length can't be
+    reconciled (the caller then drops the duals and falls back to the
+    primal-feasibility gate).
+    """
+    out = np.zeros(int(length))
+    ok = True
+
+    def _place(vals, mask, sign):
+        nonlocal ok
+        if vals is None:
+            return
+        if mask is not None and vals.size == int(mask.sum()):
+            out[mask] += sign * vals
+        elif vals.size == out.size:
+            out[:] += sign * vals
+        else:
+            ok = False
+
+    _place(up_vals, up_mask, +1.0)
+    _place(lo_vals, lo_mask, -1.0)
+    return out, ok
+
+
+def _nonneg_stack(data: SingleQPData, fmt: str = 'csc'):
+    """Build the non-negative cone block shared by the conic backends.
+
+    Stacks, in order and dropping +/-inf rows:
+        +G[h_u<inf],  -G[h_l>-inf],  +I[x_u<inf],  -I[x_l>-inf]
+    so that ``h_nn - G_nn x >= 0`` encodes every one-sided inequality and
+    box bound.
+
+    Returns ``(G_nn, h_nn, row_map)``. ``row_map[k] = (kind, idx, sign)``
+    records how non-negative dual ``k`` maps to the canonical multipliers:
+    ``kind`` is ``'ineq'`` or ``'box'``, ``idx`` the original row/variable
+    index, and ``sign`` is ``+1`` for an upper-bound row, ``-1`` for a
+    lower-bound row.
+    """
+    n = data.n
+    rows, h_parts, row_map = [], [], []
+
+    def _add(M, h, kind, idx_arr, sign):
+        rows.append(M)
+        h_parts.append(h)
+        row_map.extend((kind, int(i), sign) for i in idx_arr)
+
+    if data.G is not None:
+        G = sp.csr_matrix(data.G).astype(np.float64)
+        if data.h_u is not None:
+            hu = np.asarray(data.h_u, dtype=np.float64)
+            idx = np.nonzero(np.isfinite(hu))[0]
+            if idx.size:
+                _add(G[idx], hu[idx], 'ineq', idx, +1)
+        if data.h_l is not None:
+            hl = np.asarray(data.h_l, dtype=np.float64)
+            idx = np.nonzero(np.isfinite(hl))[0]
+            if idx.size:
+                _add(-G[idx], -hl[idx], 'ineq', idx, -1)
+    if data.x_u is not None:
+        xu = np.asarray(data.x_u, dtype=np.float64)
+        idx = np.nonzero(np.isfinite(xu))[0]
+        if idx.size:
+            _add(sp.eye(n, format='csr').astype(np.float64)[idx], xu[idx],
+                 'box', idx, +1)
+    if data.x_l is not None:
+        xl = np.asarray(data.x_l, dtype=np.float64)
+        idx = np.nonzero(np.isfinite(xl))[0]
+        if idx.size:
+            _add(-sp.eye(n, format='csr').astype(np.float64)[idx], -xl[idx],
+                 'box', idx, -1)
+
+    G_nn = sp.vstack(rows, format=fmt) if rows else sp.csr_matrix((0, n)).asformat(fmt)
+    h_nn = np.concatenate(h_parts) if h_parts else np.zeros(0)
+    return G_nn, h_nn, row_map
+
+
+def _build_cone_stack(data: SingleQPData, fmt: str = 'csc'):
+    """Compose the single-stack conic form used by Clarabel / cuClarabel /
+    Moreau:  ``A x + s = b``,  ``s in ZeroCone(n_zero) x NonnegCone(n_nn)``.
+
+    The equality block ``A_eq`` becomes the zero cone, stacked above the
+    non-negative block from :func:`_nonneg_stack`. Returns
+    ``(P_triu, q, A_combined, b_combined, n_zero, n_nn, row_map)`` with
+    ``P_triu`` the upper triangle of ``P`` (the conic solvers want only
+    that) and ``row_map`` aligned with the non-negative rows.
+    """
+    n = data.n
+    G_nn, h_nn, row_map = _nonneg_stack(data, fmt=fmt)
+
+    if data.A is not None:
+        zero = sp.csr_matrix(data.A).astype(np.float64).asformat(fmt)
+        zero_b = np.asarray(data.b, dtype=np.float64)
+    else:
+        zero = sp.csr_matrix((0, n)).asformat(fmt)
+        zero_b = np.zeros(0)
+
+    A_combined = sp.vstack([zero, G_nn], format=fmt)
+    b_combined = np.concatenate([zero_b, h_nn])
+    P_triu = sp.triu(sp.csr_matrix(data.P).astype(np.float64)).asformat(fmt)
+    q = np.asarray(data.c, dtype=np.float64)
+    return (P_triu, q, A_combined, b_combined,
+            int(zero.shape[0]), int(G_nn.shape[0]), row_map)
+
+
+def _scatter_cone_dual(z_nn, row_map, m, n):
+    """Scatter a non-negative cone dual into canonical ``(lam, mu)``.
+
+    ``z_nn`` is the non-negative part of the conic dual, aligned with
+    ``row_map`` from :func:`_nonneg_stack`. Returns ``(lam, mu)`` with each
+    set to ``None`` if the problem has no such constraint block.
+    """
+    z_nn = np.asarray(z_nn, dtype=np.float64).ravel()
+    lam = np.zeros(m)
+    mu = np.zeros(n)
+    has_ineq = has_box = False
+    for k, (kind, idx, sign) in enumerate(row_map):
+        val = sign * z_nn[k]
+        if kind == 'ineq':
+            lam[idx] += val
+            has_ineq = True
+        else:
+            mu[idx] += val
+            has_box = True
+    return (lam if has_ineq else None), (mu if has_box else None)
+
+
 # ============================================================================
 # CPU SOLVERS
 # ============================================================================
@@ -290,6 +497,7 @@ class OsqpSolver(SingleQPSolver):
         self._P = sp.csc_matrix(data.P).astype(np.float64)
         self._q = np.asarray(data.c, dtype=np.float64)
         self._A_stack, self._l, self._u = _stack_box_constraints(data)
+        self._dual_split = _stack_segment_sizes(data)
 
     @nvtx.annotate("osqp::setup", color=SOLVER_COLORS["osqp"])
     def setup(self) -> None:
@@ -315,12 +523,15 @@ class OsqpSolver(SingleQPSolver):
         r = self._last
         x = np.asarray(r.x) if r.x is not None else np.full(self._n, np.nan)
         status = str(r.info.status)
+        y, lam, mu = _split_stacked_dual(
+            r.y if r.y is not None else None, *self._dual_split)
         return SingleQPResult(
             x=x[: self._n],
             n_iter=int(r.info.iter),
             obj=float(r.info.obj_val),
             status=status,
             solved=(status == 'solved'),
+            y=y, lam=lam, mu=mu,
         )
 
 
@@ -381,12 +592,18 @@ class PiqpSparseSolver(SingleQPSolver):
     def _collect_result(self) -> SingleQPResult:
         r = self._solver.result
         status = str(r.info.status)
+        # PIQP reports eq dual (y), two-sided inequality duals (z_l/z_u),
+        # and two-sided box duals (z_bl/z_bu), each full length (no rows
+        # dropped). Recombine into the canonical signed convention.
         return SingleQPResult(
             x=np.asarray(r.x),
             n_iter=int(r.info.iter),
             obj=float(r.info.primal_obj),
             status=status,
             solved=status.endswith('SOLVED') or status.endswith('PIQP_SOLVED'),
+            y=_as_dual(getattr(r, 'y', None)),
+            lam=_diff_dual(getattr(r, 'z_u', None), getattr(r, 'z_l', None)),
+            mu=_diff_dual(getattr(r, 'z_bu', None), getattr(r, 'z_bl', None)),
         )
 
 
@@ -417,58 +634,14 @@ class ClarabelSolver(SingleQPSolver):
     def _prepare_data(self, data: SingleQPData) -> None:
         if not _CLARABEL_AVAILABLE:
             raise ImportError("clarabel not installed")
-        n = data.n
-
-        zero_rows, zero_b = [], []
-        nn_rows,   nn_b   = [], []
-
-        if data.A is not None:
-            zero_rows.append(sp.csc_matrix(data.A).astype(np.float64))
-            zero_b.append(np.asarray(data.b, dtype=np.float64))
-
-        if data.G is not None:
-            G_csc = sp.csc_matrix(data.G).astype(np.float64)
-            if data.h_u is not None:
-                hu = np.asarray(data.h_u, dtype=np.float64)
-                m = np.isfinite(hu)
-                if m.any():
-                    nn_rows.append(G_csc[m]); nn_b.append(hu[m])
-            if data.h_l is not None:
-                hl = np.asarray(data.h_l, dtype=np.float64)
-                m = np.isfinite(hl)
-                if m.any():
-                    nn_rows.append(-G_csc[m]); nn_b.append(-hl[m])
-
-        if data.x_u is not None:
-            xu = np.asarray(data.x_u, dtype=np.float64)
-            m = np.isfinite(xu)
-            if m.any():
-                nn_rows.append(sp.eye(n, format='csc').astype(np.float64)[m])
-                nn_b.append(xu[m])
-        if data.x_l is not None:
-            xl = np.asarray(data.x_l, dtype=np.float64)
-            m = np.isfinite(xl)
-            if m.any():
-                nn_rows.append(-sp.eye(n, format='csc').astype(np.float64)[m])
-                nn_b.append(-xl[m])
-
-        zero_csc = (sp.vstack(zero_rows, format='csc')
-                    if zero_rows else sp.csc_matrix((0, n)))
-        nn_csc = (sp.vstack(nn_rows, format='csc')
-                  if nn_rows else sp.csc_matrix((0, n)))
-
-        self._A = sp.vstack([zero_csc, nn_csc], format='csc')
-        self._b = (np.concatenate(zero_b + nn_b)
-                   if (zero_b or nn_b) else np.zeros(0))
-
-        # Clarabel takes only the upper-triangular part of P.
-        self._P = sp.triu(
-            sp.csc_matrix(data.P).astype(np.float64), format='csc')
-        self._q = np.asarray(data.c, dtype=np.float64)
-
-        self._n_eq = int(zero_csc.shape[0])
-        self._n_ineq = int(nn_csc.shape[0])
-        self._n = n
+        # Zero cone (A_eq) over a non-negative cone (split inequalities and
+        # box bounds); _build_cone_stack also returns the dual row-map used
+        # to recombine the conic dual in _collect_result.
+        (self._P, self._q, self._A, self._b,
+         self._n_eq, self._n_ineq, self._row_map) = _build_cone_stack(
+            data, fmt='csc')
+        self._m = data.m
+        self._n = data.n
 
     @nvtx.annotate("clarabel::setup", color=SOLVER_COLORS["clarabel"])
     def setup(self) -> None:
@@ -499,12 +672,19 @@ class ClarabelSolver(SingleQPSolver):
     def _collect_result(self) -> SingleQPResult:
         r = self._last
         status = str(r.status)
+        # Clarabel's conic dual z = [zero-cone (eq); nonneg], already in the
+        # canonical sign. Split it back into (y, lam, mu).
+        z = np.asarray(r.z, dtype=np.float64).ravel()
+        y = _as_dual(z[:self._n_eq])
+        lam, mu = _scatter_cone_dual(z[self._n_eq:], self._row_map,
+                                     self._m, self._n)
         return SingleQPResult(
             x=np.asarray(r.x)[: self._n],
             n_iter=int(r.iterations),
             obj=float(r.obj_val),
             status=status,
             solved=('solved' in status.lower()),
+            y=y, lam=lam, mu=mu,
         )
 
 
@@ -783,6 +963,50 @@ class GurobiSolver(SingleQPSolver):
         self._model.reset()
         self._model.optimize()
 
+    def _gurobi_duals(self):
+        """Map Gurobi's duals to canonical (y, lam, mu).
+
+        Constraint multipliers ``Pi`` carry the opposite sign of our
+        convention, so canonical ``y = -Pi`` and ``mu = -RC`` (reduced
+        costs). Inequalities were added as separate ``ineq_u`` (<=) and
+        ``ineq_l`` (>=) blocks over the finite-bound rows; they are matched
+        back to their G rows through the same masks. Returns
+        (None, None, None) if the inequality rows can't be matched, so the
+        check falls back to the primal-feasibility gate.
+        """
+        m = self._model
+        pi = {}
+        for con in m.getConstrs():
+            name = con.ConstrName            # e.g. 'eq[3]', 'ineq_u[1]'
+            base = name[:name.index('[')] if '[' in name else name
+            pi.setdefault(base, []).append(con.Pi)
+
+        y = (-np.asarray(pi['eq'], dtype=np.float64)
+             if (self._A is not None and pi.get('eq')) else None)
+        mu = _as_dual(-np.asarray(self._x.RC, dtype=np.float64))
+
+        lam = None
+        if self._G is not None:
+            lam = np.zeros(self._G.shape[0])
+            ok = True
+            if self._h_u is not None:
+                mask_u = np.isfinite(self._h_u)
+                pu = pi.get('ineq_u', [])
+                if int(mask_u.sum()) == len(pu):
+                    lam[mask_u] += -np.asarray(pu, dtype=np.float64)
+                else:
+                    ok = False
+            if self._h_l is not None:
+                mask_l = np.isfinite(self._h_l)
+                pl = pi.get('ineq_l', [])
+                if int(mask_l.sum()) == len(pl):
+                    lam[mask_l] += -np.asarray(pl, dtype=np.float64)
+                else:
+                    ok = False
+            if not ok:
+                return None, None, None
+        return y, lam, mu
+
     def _collect_result(self) -> SingleQPResult:
         m = self._model
         status = m.Status
@@ -794,9 +1018,12 @@ class GurobiSolver(SingleQPSolver):
                         12: 'NUMERIC', 13: 'SUBOPTIMAL'}
         status_str = status_names.get(status, f'Gurobi status={status}')
 
+        y = lam = mu = None
         if solved:
             x = np.asarray(self._x.X, dtype=np.float64)
             obj = float(m.ObjVal)
+            # Pi / RC are only available for an optimal basis.
+            y, lam, mu = self._gurobi_duals()
         else:
             x = np.full(self._n, np.nan)
             obj = float('nan')
@@ -811,6 +1038,7 @@ class GurobiSolver(SingleQPSolver):
         return SingleQPResult(
             x=x, n_iter=n_iter, obj=obj,
             status=status_str, solved=solved,
+            y=y, lam=lam, mu=mu,
         )
 
 
@@ -843,6 +1071,7 @@ class QpalmSolver(SingleQPSolver):
         self._P = sp.csc_matrix(data.P).astype(np.float64)
         self._q = np.asarray(data.c, dtype=np.float64)
         self._A_stack, self._bmin, self._bmax = _stack_box_constraints(data)
+        self._dual_split = _stack_segment_sizes(data)
 
     @nvtx.annotate("qpalm::setup", color=SOLVER_COLORS["qpalm"])
     def setup(self) -> None:
@@ -871,12 +1100,15 @@ class QpalmSolver(SingleQPSolver):
         info = self._solver.info
         x = np.asarray(sol.x)[: self._n]
         status = str(info.status)
+        y, lam, mu = _split_stacked_dual(
+            np.asarray(sol.y), *self._dual_split)
         return SingleQPResult(
             x=x,
             n_iter=int(info.iter),
             obj=float(info.objective),
             status=status,
             solved=('solved' in status.lower()),
+            y=y, lam=lam, mu=mu,
         )
 
 
@@ -1108,48 +1340,19 @@ class QocoSolver(SingleQPSolver):
             self._b = None
             self._p = 0
 
-        # Inequality block: stack into one big nonneg-orthant cone
-        # [ G x <= h_u  →  +G x <= h_u                  ]
-        # [ G x >= h_l  →  -G x <= -h_l                 ]
-        # [   x <= x_u  →  +I x <= x_u                  ]
-        # [   x >= x_l  →  -I x <= -x_l                 ]
-        # i.e. h - G_stack x ∈ R_+^m_total.
-        # Drop rows where the bound is +/-inf — qoco doesn't accept inf RHS.
-        rows, h_parts = [], []
-        if data.G is not None:
-            G_csc = sp.csc_matrix(data.G).astype(np.float64)
-            if data.h_u is not None:
-                hu = np.asarray(data.h_u, dtype=np.float64)
-                mask = np.isfinite(hu)
-                if mask.any():
-                    rows.append(G_csc[mask])
-                    h_parts.append(hu[mask])
-            if data.h_l is not None:
-                hl = np.asarray(data.h_l, dtype=np.float64)
-                mask = np.isfinite(hl)
-                if mask.any():
-                    rows.append(-G_csc[mask])
-                    h_parts.append(-hl[mask])
-        if data.x_u is not None:
-            xu = np.asarray(data.x_u, dtype=np.float64)
-            mask = np.isfinite(xu)
-            if mask.any():
-                rows.append(sp.eye(n, format='csc').astype(np.float64)[mask])
-                h_parts.append(xu[mask])
-        if data.x_l is not None:
-            xl = np.asarray(data.x_l, dtype=np.float64)
-            mask = np.isfinite(xl)
-            if mask.any():
-                rows.append(-sp.eye(n, format='csc').astype(np.float64)[mask])
-                h_parts.append(-xl[mask])
-
-        if rows:
-            self._G = sp.vstack(rows, format='csc')
-            self._h = np.concatenate(h_parts)
+        # Inequality block: one big non-negative-orthant cone such that
+        # h - G_stack x in R_+, i.e. [+G; -G; +I; -I] with +/-inf rows
+        # dropped. _nonneg_stack also returns the dual row-map so the cone
+        # dual can be split back into canonical (lam, mu).
+        G_nn, h_nn, self._row_map = _nonneg_stack(data, fmt='csc')
+        self._m = int(G_nn.shape[0])
+        self._m_ineq = data.m
+        if self._m:
+            self._G = G_nn
+            self._h = h_nn
         else:
             self._G = None
             self._h = None
-        self._m = self._G.shape[0] if self._G is not None else 0
 
         # qoco expects only the upper-triangular part of P (passing the
         # full symmetric matrix returns ``Setup Error (Error Code 3)``).
@@ -1183,12 +1386,20 @@ class QocoSolver(SingleQPSolver):
     def _collect_result(self) -> SingleQPResult:
         r = self._last
         status = str(r.status)
+        # qoco reports the equality dual (y) and the cone dual (z, aligned
+        # with the non-negative stack), both in canonical sign.
+        y = _as_dual(getattr(r, 'y', None)) if self._p else None
+        lam = mu = None
+        z = getattr(r, 'z', None)
+        if z is not None and self._m:
+            lam, mu = _scatter_cone_dual(z, self._row_map, self._m_ineq, self._n)
         return SingleQPResult(
             x=np.asarray(r.x),
             n_iter=int(r.iters),
             obj=float(r.obj),
             status=status,
             solved=('solved' in status.lower()),
+            y=y, lam=lam, mu=mu,
         )
 
 
@@ -1245,6 +1456,60 @@ class CupiqpSolverMixin(SingleQPSolver):
 
         self._setup_kwargs = kw
 
+        # Finite-bound masks: cuPIQP's inequality AND box duals omit the
+        # +/-inf rows, so _collect_result needs these to scatter the
+        # one-sided multipliers back to canonical positions. (The multistage
+        # subclass overrides this method and never sets _dual_masks, so it
+        # emits no flat duals.)
+        def _mask(v):
+            return (np.isfinite(np.asarray(v, dtype=np.float64))
+                    if v is not None else None)
+        self._dual_masks = dict(
+            m=data.m,
+            hu=_mask(data.h_u) if data.G is not None else None,
+            hl=_mask(data.h_l) if data.G is not None else None,
+            xu=_mask(data.x_u),
+            xl=_mask(data.x_l),
+        )
+
+    def _flat_duals(self, res):
+        """Map cuPIQP's native duals to canonical (y, lam, mu).
+
+        cuPIQP reports one-sided multipliers (z_u/z_l for inequalities,
+        z_bu/z_bl for box bounds) covering only the finite-bound rows, so
+        each is scattered back through the stored masks. Returns
+        (None, None, None) when a length can't be reconciled, so the check
+        falls back to the primal-feasibility gate rather than flagging a
+        good solve via a missing stationarity term.
+        """
+        masks = getattr(self, '_dual_masks', None)
+        if masks is None:
+            return None, None, None
+        try:
+            y = _as_dual(cp.asnumpy(res.y[0]))
+
+            zu = _as_dual(cp.asnumpy(res.z_u[0]))
+            zl = _as_dual(cp.asnumpy(res.z_l[0]))
+            m = masks['m']
+            if m and (zu is not None or zl is not None):
+                lam, ok_l = _scatter_two_sided(m, zu, masks['hu'], zl, masks['hl'])
+            else:
+                lam, ok_l = None, True
+
+            zbu = _as_dual(cp.asnumpy(res.z_bu[0]))
+            zbl = _as_dual(cp.asnumpy(res.z_bl[0]))
+            if zbu is not None or zbl is not None:
+                mu, ok_b = _scatter_two_sided(self._n, zbu, masks['xu'],
+                                              zbl, masks['xl'])
+            else:
+                mu, ok_b = None, True
+
+            if not (ok_l and ok_b):
+                return None, None, None   # drop all duals; primal-only gate
+            return y, lam, mu
+        except Exception:
+            return None, None, None
+
     def setup(self) -> None:
         import cupiqp
         with nvtx.annotate(f"{self.name}::setup",
@@ -1265,15 +1530,18 @@ class CupiqpSolverMixin(SingleQPSolver):
 
     def _collect_result(self) -> SingleQPResult:
         from cupiqp import Status as CupiqpStatus
-        info = self._solver.result.info
+        res = self._solver.result
+        info = res.info
         status_enum = info.status[0]   # Status enum (B=1)
-        x_host = cp.asnumpy(self._solver.result.x[0])
+        x_host = cp.asnumpy(res.x[0])
+        y, lam, mu = self._flat_duals(res)
         return SingleQPResult(
             x=x_host[: self._n],
             n_iter=int(info.iter[0]),
             obj=float(info.primal_obj[0]),
             status=str(status_enum),
             solved=(status_enum == CupiqpStatus.CUPIQP_SOLVED),
+            y=y, lam=lam, mu=mu,
         )
 
 
@@ -1392,48 +1660,13 @@ class CuClarabelSolver(SingleQPSolver):
             raise ImportError("juliacall not installed")
         n = data.n
 
-        # Compose Clarabel constraint blocks: Ax + s = b, s ∈ {Zero, Nonneg}
-        zero_rows, zero_b = [], []
-        nn_rows,   nn_b   = [], []
-
-        if data.A is not None:
-            zero_rows.append(sp.csr_matrix(data.A).astype(np.float64))
-            zero_b.append(np.asarray(data.b, dtype=np.float64))
-
-        if data.G is not None:
-            G_csr = sp.csr_matrix(data.G).astype(np.float64)
-            if data.h_u is not None:
-                hu = np.asarray(data.h_u, dtype=np.float64)
-                m = np.isfinite(hu)
-                if m.any():
-                    nn_rows.append(G_csr[m]); nn_b.append(hu[m])
-            if data.h_l is not None:
-                hl = np.asarray(data.h_l, dtype=np.float64)
-                m = np.isfinite(hl)
-                if m.any():
-                    nn_rows.append(-G_csr[m]); nn_b.append(-hl[m])
-
-        if data.x_u is not None:
-            xu = np.asarray(data.x_u, dtype=np.float64)
-            m = np.isfinite(xu)
-            if m.any():
-                nn_rows.append(sp.eye(n, format='csr').astype(np.float64)[m])
-                nn_b.append(xu[m])
-        if data.x_l is not None:
-            xl = np.asarray(data.x_l, dtype=np.float64)
-            m = np.isfinite(xl)
-            if m.any():
-                nn_rows.append(-sp.eye(n, format='csr').astype(np.float64)[m])
-                nn_b.append(-xl[m])
-
-        zero_csr = (sp.vstack(zero_rows, format='csr')
-                    if zero_rows else sp.csr_matrix((0, n)))
-        nn_csr = (sp.vstack(nn_rows, format='csr')
-                  if nn_rows else sp.csr_matrix((0, n)))
-
-        A_combined = sp.vstack([zero_csr, nn_csr], format='csr')
-        b_combined = (np.concatenate(zero_b + nn_b)
-                      if (zero_b or nn_b) else np.zeros(0))
+        # Compose Clarabel constraint blocks Ax + s = b, s in {Zero, Nonneg};
+        # _build_cone_stack also returns the dual row-map. (We keep the full
+        # P here, not its upper triangle, since this PythonExt path expects
+        # the complete symmetric matrix.)
+        (_, _, A_combined, b_combined,
+         self._zero_dim, self._nn_dim, self._row_map) = _build_cone_stack(
+            data, fmt='csr')
 
         # Move everything to GPU once. Indices/indptr must be int32 for
         # CuSparseMatrixCSR; PythonExt expects raw pointers.
@@ -1453,8 +1686,7 @@ class CuClarabelSolver(SingleQPSolver):
         self._bgpu = cp.ascontiguousarray(
             cp.asarray(b_combined, dtype=cp.float64))
 
-        self._zero_dim = int(zero_csr.shape[0])
-        self._nn_dim   = int(nn_csr.shape[0])
+        self._m = data.m
         self._n = n
 
     @nvtx.annotate("cuclarabel::setup", color=SOLVER_COLORS["cuclarabel"])
@@ -1536,12 +1768,20 @@ class CuClarabelSolver(SingleQPSolver):
         x_jl = jl.seval("Array(solver.solution.x)")  # GPU → host vector
         x_np = np.asarray(x_jl)[: self._n]
         status = str(jl.seval("string(solver.solution.status)"))
+        # Conic dual z = [zero-cone (eq); nonneg], canonical sign (same as
+        # CPU Clarabel). Pull to host and split into (y, lam, mu).
+        z = np.asarray(jl.seval("Array(solver.solution.z)"),
+                       dtype=np.float64).ravel()
+        y = _as_dual(z[:self._zero_dim])
+        lam, mu = _scatter_cone_dual(z[self._zero_dim:], self._row_map,
+                                     self._m, self._n)
         return SingleQPResult(
             x=x_np,
             n_iter=int(jl.seval("solver.solution.iterations")),
             obj=float(jl.seval("solver.solution.obj_val")),
             status=status,
             solved=('solved' in status.lower()),
+            y=y, lam=lam, mu=mu,
         )
 
 

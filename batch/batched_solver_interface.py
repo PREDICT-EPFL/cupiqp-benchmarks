@@ -65,6 +65,7 @@ _PIQP_AVAILABLE       = _importlib_util.find_spec("piqp") is not None
 _MOREAU_AVAILABLE     = _importlib_util.find_spec("moreau") is not None
 _MOREAU_JAX_AVAILABLE = _importlib_util.find_spec("moreau") is not None
 _JAXOPT_AVAILABLE     = _importlib_util.find_spec("jaxopt") is not None
+_QOCO_AVAILABLE       = _importlib_util.find_spec("qoco") is not None
 
 
 
@@ -76,6 +77,7 @@ SOLVER_COLORS = {
     "moreau-jax":          "purple",
     "jaxopt":              "magenta",
     "cuclarabel":          "red",
+    "qoco-gpu":            "cyan",
 }
 
 
@@ -881,6 +883,87 @@ class PiqpDenseCpuBatchedSolver(PiqpCpuBatchedSolverBase):
         return _build_piqp_dense_problems(_piqp_dense_data(data))
 
 
+class PiqpCpuSingleSolverBase(PiqpCpuBatchedSolverBase):
+    """Single-process, single-thread PIQP CPU baseline.
+
+    Same problem build and same per-problem solve loop as the multiprocess
+    base, but the whole batch is solved in this process: no worker subprocess
+    and no inter-process result transfer. This is the natural single-process
+    reference for the batched GPU solvers, without the IPC cost that
+    ``PiqpCpuBatchedSolverBase(num_workers=1)`` would fold into the timed solve.
+    No ``threadpool_limits`` is applied (there are no sibling workers to
+    oversubscribe against); PIQP runs with its native threading.
+    ``num_workers`` is ignored.
+
+    Subclasses set ``_SOLVER_KIND`` and ``_build_problems`` exactly as for the
+    multiprocess base.
+    """
+
+    def _prepare_data(self, data: BatchedQPData) -> None:
+        if not _PIQP_AVAILABLE:
+            raise ImportError("piqp is required for the PIQP CPU solvers")
+        self._data = data
+        self._probs = self._build_problems(data)
+
+    def setup(self) -> None:
+        import piqp
+
+        Solver = piqp.DenseSolver if self._SOLVER_KIND == "dense" \
+            else piqp.SparseSolver
+        self._out = _alloc_piqp_outputs(self._data)
+        p0 = self._probs[0]
+        solver = Solver()
+        solver.settings.verbose = False
+        solver.settings.eps_abs = self.tol_abs
+        solver.settings.max_iter = self.max_iter
+        solver.setup(P=p0["P"], c=p0["c"], A=p0["A"], b=p0["b"],
+                     G=p0["G"], h_l=p0["h_l"], h_u=p0["h_u"],
+                     x_l=p0["x_l"], x_u=p0["x_u"])
+        self._solver = solver
+
+    def solve(self) -> None:
+        from piqp_parallel_worker import _solve_chunk
+
+        chunk = _solve_chunk(self._solver, self._probs)
+        # _solve_chunk returns only the blocks present in the problem; scatter
+        # them into the pre-allocated full-batch buffers (absent sides stay
+        # None, matching what _piqp_result expects).
+        for key, block in chunk.items():
+            self._out[key][:] = block
+
+    def _collect_result(self) -> BatchedQPResult:
+        return _piqp_result(self.name, self._data, self._out)
+
+    def teardown(self) -> None:
+        self._solver = None
+
+
+class PiqpSparseCpuSingleSolver(PiqpCpuSingleSolverBase):
+    """In-process, single-thread PIQP **sparse** LDLT CPU baseline."""
+
+    _SOLVER_KIND = "sparse"
+
+    @property
+    def name(self) -> str:
+        return "piqp-sparse-1core"
+
+    def _build_problems(self, data: BatchedQPData) -> list:
+        return _build_piqp_problems(_piqp_native_data(data))
+
+
+class PiqpDenseCpuSingleSolver(PiqpCpuSingleSolverBase):
+    """In-process, single-thread PIQP **dense** CPU baseline."""
+
+    _SOLVER_KIND = "dense"
+
+    @property
+    def name(self) -> str:
+        return "piqp-dense-1core"
+
+    def _build_problems(self, data: BatchedQPData) -> list:
+        return _build_piqp_dense_problems(_piqp_dense_data(data))
+
+
 # ======================================================================
 # moreau (GPU, PyTorch)
 # ======================================================================
@@ -1348,4 +1431,498 @@ class JaxoptBatchedSolver(BatchedQPSolver):
             total=self._data.B,
             solver_name=self.name,
             index_nonoptimal=[], index_unterminated=[],
+        )
+
+
+# ======================================================================
+# cuClarabel (GPU, Clarabel.jl + CUDA.jl via juliacall)
+# ======================================================================
+#
+# cuClarabel is not a batched solver. To benchmark it on a batch we
+# concatenate the B problems into one block-diagonal mega-QP and solve it in a
+# single call:
+#
+#     P_big = blkdiag(P_0, ..., P_{B-1})            (Bn x Bn)
+#     q_big = [c_0; ...; c_{B-1}]
+#     A_big = blkdiag(A_0, ..., A_{B-1}),  b_big = [b_0; ...; b_{B-1}]
+#
+# where each member's  A_i x_i + s_i = b_i,  s_i in Zero(p_i) x Nonneg(nn_i)
+# is its Clarabel cone form: the equality block A_eq becomes the zero cone,
+# and the non-negative cone stacks the *finite-bound* rows of  G x <= h_u,
+# h_l <= G x,  x <= x_u,  x_l <= x  (rows whose bound is +/-inf carry no
+# constraint and are dropped, so per-member cone sizes may differ). The cone
+# list follows the block order [Zero_0, Nonneg_0, Zero_1, Nonneg_1, ...].
+#
+# Mirrors the single-QP CuClarabelSolver in single_solver_interface.py: cupy
+# CSR matrices, raw GPU pointers handed to Julia through Clarabel's PythonExt
+# FFI, and direct_solve_method=:cudss for the KKT solve.
+#
+# Because it is a single mega-solve, Clarabel reports ONE status / iteration
+# count for the whole batch, not per problem; _collect_result reports it for
+# every member. The harness's independent KKT check (kkt_tol) then recomputes
+# true per-problem optimality from the returned primal/dual, so the reported
+# count is corrected to the same yardstick as the other solvers.
+# ---------------------------------------------------------------------------
+
+# juliacall is probed with find_spec (no import); the Julia runtime is started
+# lazily inside CuClarabelBatchedSolver, exactly as in the single-QP wrapper.
+_CUCLARABEL_AVAILABLE = _importlib_util.find_spec("juliacall") is not None
+
+
+def _clarabel_member_stack(P_csr, A_eq, b_eq, G_csr, h_l, h_u, x_l, x_u, n):
+    """Build one batch member's Clarabel cone form, dropping infinite rows.
+
+    Returns ``(A_i, b_i, zero_dim, nn_rows)``:
+      * ``A_i`` (CSR) and ``b_i`` -- the stacked  [A_eq; finite nonneg rows].
+      * ``zero_dim`` -- number of equality (zero-cone) rows.
+      * ``nn_rows`` -- ordered ``(side, orig_row)`` per non-negative row, where
+        ``side`` is 'u'/'l'/'xu'/'xl'; used to scatter the dual back per side.
+    """
+    blocks, b_parts, nn_rows = [], [], []
+
+    if A_eq is not None and A_eq.shape[0] > 0:
+        blocks.append(A_eq)
+        b_parts.append(b_eq)
+        zero_dim = A_eq.shape[0]
+    else:
+        zero_dim = 0
+
+    def _add_ineq(bound, sign, side):
+        idx = np.flatnonzero(np.isfinite(bound))
+        if idx.size:
+            blocks.append(sign * G_csr[idx])
+            b_parts.append(sign * np.asarray(bound, dtype=np.float64)[idx])
+            nn_rows.extend(((side, int(j)) for j in idx))
+
+    if G_csr is not None and h_u is not None:
+        _add_ineq(h_u, 1.0, 'u')
+    if G_csr is not None and h_l is not None:
+        _add_ineq(h_l, -1.0, 'l')
+
+    eye = None
+    for bound, sign, side in ((x_u, 1.0, 'xu'), (x_l, -1.0, 'xl')):
+        if bound is None:
+            continue
+        idx = np.flatnonzero(np.isfinite(bound))
+        if not idx.size:
+            continue
+        if eye is None:
+            eye = sp.identity(n, format='csr', dtype=np.float64)
+        blocks.append(sign * eye[idx])
+        b_parts.append(sign * np.asarray(bound, dtype=np.float64)[idx])
+        nn_rows.extend(((side, int(j)) for j in idx))
+
+    if blocks:
+        A_i = sp.vstack(blocks, format='csr')
+        b_i = np.concatenate(b_parts)
+    else:
+        A_i = sp.csr_matrix((0, n), dtype=np.float64)
+        b_i = np.zeros(0, dtype=np.float64)
+    return A_i, b_i, zero_dim, nn_rows
+
+
+class CuClarabelBatchedSolver(BatchedQPSolver):
+    """cuClarabel run on a batch by solving one block-diagonal mega-QP.
+
+    Requires Clarabel.jl + CUDA.jl + CUDA.CUSPARSE in the Julia environment and
+    libcudss at runtime; juliacall bridges Python -> Julia.
+    """
+
+    # Class-level cache shared by all instances in this process: the Julia
+    # runtime, the ``using Clarabel/CUDA`` load and the PythonExt handle are
+    # built once (a fresh solver per benchmark cell would otherwise re-run the
+    # Julia init inside its timed setup()).
+    _jl_initialized = False
+    _pyext = None
+
+    @property
+    def name(self) -> str:
+        return "cuclarabel"
+
+    @classmethod
+    def _init_julia(cls):
+        if cls._jl_initialized:
+            return
+        from juliacall import Main as jl
+        jl.seval("using Clarabel, LinearAlgebra, SparseArrays")
+        jl.seval("using CUDA, CUDA.CUSPARSE")
+        cls._pyext = jl.Base.get_extension(jl.Clarabel, jl.Symbol("PythonExt"))
+        if cls._pyext is None:
+            raise RuntimeError(
+                "Clarabel.PythonExt extension not loaded -- make sure your "
+                "Clarabel.jl version supports the Python CUDA bridge.")
+        cls._jl_initialized = True
+
+    def _prepare_data(self, data: BatchedQPData) -> None:
+        if not _CUCLARABEL_AVAILABLE:
+            raise ImportError("juliacall is required for CuClarabelBatchedSolver")
+
+        self._data = data
+        ds = _piqp_native_data(data)   # shared-pattern sparse view
+        B, n, m, p = ds.B, ds.n, ds.m, ds.p
+        self._B, self._n, self._m, self._p = B, n, m, p
+
+        # Which constraint sides exist for the whole batch (shapes mirror
+        # _alloc_piqp_outputs); absent sides stay None in the result.
+        self._has_eq = p > 0
+        self._has_gu = ds.G is not None and ds.h_u is not None
+        self._has_gl = ds.G is not None and ds.h_l is not None
+        self._has_xu = ds.x_u is not None
+        self._has_xl = ds.x_l is not None
+
+        def _row(v, i):
+            return None if v is None else np.asarray(v[i], dtype=np.float64)
+
+        P_blocks, A_blocks, b_parts = [], [], []
+        zero_dims = np.empty(B, dtype=np.int64)
+        nn_dims = np.empty(B, dtype=np.int64)
+        self._nn_rows = []   # per-member ordered (side, orig_row) list
+
+        for i in range(B):
+            P_i = ds.P.to_scipy_csc(i).tocsr().astype(np.float64)   # full symmetric
+            A_eq_i = ds.A.to_scipy_csc(i).tocsr().astype(np.float64) if ds.A is not None else None
+            G_i = ds.G.to_scipy_csc(i).tocsr().astype(np.float64) if ds.G is not None else None
+            A_i, b_i, zd, nn_rows = _clarabel_member_stack(
+                P_i, A_eq_i, _row(ds.b, i), G_i,
+                _row(ds.h_l, i), _row(ds.h_u, i),
+                _row(ds.x_l, i), _row(ds.x_u, i), n)
+            P_blocks.append(P_i)
+            A_blocks.append(A_i)
+            b_parts.append(b_i)
+            zero_dims[i] = zd
+            nn_dims[i] = len(nn_rows)
+            self._nn_rows.append(nn_rows)
+
+        P_big = sp.block_diag(P_blocks, format="csr").astype(np.float64)
+        A_big = sp.block_diag(A_blocks, format="csr").astype(np.float64)
+        q_big = np.ascontiguousarray(ds.c, dtype=np.float64).reshape(-1)
+        b_big = np.concatenate(b_parts) if b_parts else np.zeros(0, dtype=np.float64)
+        self._zero_dims = zero_dims
+        self._nn_dims = nn_dims
+
+        def _to_gpu_csr(M):
+            G = gpu_csr_matrix(M)
+            G.indices = G.indices.astype(cp.int32)
+            G.indptr = G.indptr.astype(cp.int32)
+            G.data = cp.ascontiguousarray(G.data, dtype=cp.float64)
+            return G
+
+        self._Pgpu = _to_gpu_csr(P_big)
+        self._Agpu = _to_gpu_csr(A_big)
+        self._qgpu = cp.ascontiguousarray(cp.asarray(q_big, dtype=cp.float64))
+        self._bgpu = cp.ascontiguousarray(cp.asarray(b_big, dtype=cp.float64))
+
+    @nvtx.annotate("cuclarabel::setup", color=SOLVER_COLORS.get("cuclarabel", "red"))
+    def setup(self) -> None:
+        self._init_julia()
+        from juliacall import Main as jl
+        pyext = self._pyext
+        N = self._B * self._n
+
+        if self._Pgpu.nnz != 0:
+            jl.P = pyext.cupy_to_cucsrmat(
+                jl.Float64,
+                int(self._Pgpu.data.data.ptr),
+                int(self._Pgpu.indices.data.ptr),
+                int(self._Pgpu.indptr.data.ptr),
+                self._Pgpu.shape[0], self._Pgpu.shape[1], self._Pgpu.nnz)
+        else:
+            jl.seval(f"P = CuSparseMatrixCSR(sparse(Float64[], Float64[], "
+                     f"Float64[], {N}, {N}))")
+
+        jl.q = pyext.cupy_to_cuvector(
+            jl.Float64, int(self._qgpu.data.ptr), self._qgpu.size)
+        jl.A = pyext.cupy_to_cucsrmat(
+            jl.Float64,
+            int(self._Agpu.data.data.ptr),
+            int(self._Agpu.indices.data.ptr),
+            int(self._Agpu.indptr.data.ptr),
+            self._Agpu.shape[0], self._Agpu.shape[1], self._Agpu.nnz)
+        jl.b = pyext.cupy_to_cuvector(
+            jl.Float64, int(self._bgpu.data.ptr), self._bgpu.size)
+
+        # Build the per-member [Zero; Nonneg] cone list on the Julia side from
+        # the two size arrays (one loop in Julia rather than B*2 seval calls).
+        jl.zero_dims = self._zero_dims
+        jl.nn_dims = self._nn_dims
+        jl.seval("""
+            cones = Clarabel.SupportedCone[]
+            for i in 1:length(zero_dims)
+                zd = Int(zero_dims[i]); nd = Int(nn_dims[i])
+                zd > 0 && push!(cones, Clarabel.ZeroConeT(zd))
+                nd > 0 && push!(cones, Clarabel.NonnegativeConeT(nd))
+            end
+        """)
+
+        jl.seval(f"""
+            settings = Clarabel.Settings(
+                direct_solve_method = :cudss,
+                tol_gap_abs = {self.tol_abs},
+                tol_gap_rel = {self.tol_abs},
+                tol_feas    = {self.tol_abs},
+                max_iter    = {self.max_iter},
+                verbose     = false,
+            )
+            solver = Clarabel.Solver(settings)
+            solver = Clarabel.setup!(solver, P, q, A, b, cones)
+        """)
+
+    @nvtx.annotate("cuclarabel::solve", color=SOLVER_COLORS.get("cuclarabel", "red"))
+    def solve(self) -> None:
+        from juliacall import Main as jl
+        # Clarabel.jl + CUDA.jl run on Julia's own CUDA stream; solve! returns
+        # once kernels are queued, so an explicit CUDA.synchronize() from Julia
+        # is needed for the timed window to cover the actual GPU work. The
+        # trailing CuPy sync is kept for symmetry.
+        jl.seval("Clarabel.solve!(solver); CUDA.synchronize()")
+        cp.cuda.Device(0).synchronize()
+
+    def _collect_result(self) -> BatchedQPResult:
+        from juliacall import Main as jl
+        B, n, m, p = self._B, self._n, self._m, self._p
+
+        x = np.asarray(jl.seval("Array(solver.solution.x)"),
+                       dtype=np.float64).reshape(B, n)
+        z = np.asarray(jl.seval("Array(solver.solution.z)"),
+                       dtype=np.float64).ravel()
+        status = str(jl.seval("string(solver.solution.status)"))
+        n_iter = int(jl.seval("solver.solution.iterations"))
+        solved = ("solved" in status.lower())
+
+        # Pre-allocate the per-side dual blocks that exist for this batch.
+        y = np.zeros((B, p)) if self._has_eq else None
+        z_u = np.zeros((B, m)) if self._has_gu else None
+        z_l = np.zeros((B, m)) if self._has_gl else None
+        z_xu = np.zeros((B, n)) if self._has_xu else None
+        z_xl = np.zeros((B, n)) if self._has_xl else None
+        side_to_arr = {"u": z_u, "l": z_l, "xu": z_xu, "xl": z_xl}
+
+        # Walk the conic dual block by block, in the same [Zero_i; Nonneg_i]
+        # order the cones were built. Clarabel's nonneg dual is already the
+        # canonical nonnegative multiplier for each side (no sign flip): the
+        # lower sides were encoded as -G x <= -h_l / -x <= -x_l, so their dual
+        # is z_l / z_xl directly.
+        off = 0
+        for i in range(B):
+            zd = int(self._zero_dims[i])
+            if y is not None and zd:
+                y[i] = z[off:off + zd]
+            off += zd
+            nd = int(self._nn_dims[i])
+            nn = z[off:off + nd]
+            off += nd
+            for k, (side, row) in enumerate(self._nn_rows[i]):
+                arr = side_to_arr[side]
+                if arr is not None:
+                    arr[i, row] = nn[k]
+
+        # One mega-solve -> one status shared by every member. The harness
+        # KKT check (when enabled) overrides these per-problem counts.
+        idx_bad = [] if solved else list(range(B))
+        return BatchedQPResult(
+            x=x,
+            setup_time_ms=0, solve_time_ms=0, solve_times_all=[],
+            n_optimal=B if solved else 0,
+            n_terminated=B if solved else 0,
+            total=B,
+            solver_name=self.name,
+            index_nonoptimal=idx_bad,
+            index_unterminated=idx_bad,
+            n_iter_max=n_iter,
+            y=y, z_u=z_u, z_l=z_l, z_xu=z_xu, z_xl=z_xl,
+        )
+
+
+# ---------------------------------------------------------------------------
+# qoco-gpu run on a batch by solving one block-diagonal mega-QP.
+#
+# qoco-gpu (qoco built with algebra='cuda') solves the conic QP
+#     min 0.5 x^T P x + c^T x  s.t.  A x = b,  h - G x in K
+# with K a non-negative orthant for plain QPs. Stacking the B problems as a
+# block-diagonal mega-QP keeps the SAME row layout as the cuClarabel wrapper:
+# the equality rows become the single big A/b equality block and every finite
+# inequality / box row becomes one row of a single big non-negative orthant
+# (l = total finite rows), so _clarabel_member_stack is reused verbatim.
+#
+# Unlike cuClarabel this wrapper hands scipy matrices straight to qoco (which
+# performs its own host->device transfer inside the timed setup), wants only
+# the upper triangle of P, and needs no per-member cone list -- one orthant of
+# dimension l covers the whole batch.
+#
+# As with cuClarabel it is a single mega-solve, so qoco reports ONE status /
+# iteration count for the whole batch; _collect_result reports it for every
+# member and the harness's independent KKT check (kkt_tol) recomputes true
+# per-problem optimality.
+# ---------------------------------------------------------------------------
+
+
+class QocoGpuBatchedSolver(BatchedQPSolver):
+    """qoco-gpu run on a batch by solving one block-diagonal mega-QP.
+
+    Requires the qoco wheel built with CUDA support (algebra='cuda') and
+    libcudss on the runtime library path.
+    """
+
+    @property
+    def name(self) -> str:
+        return "qoco-gpu"
+
+    def _prepare_data(self, data: BatchedQPData) -> None:
+        if not _QOCO_AVAILABLE:
+            raise ImportError("qoco is required for QocoGpuBatchedSolver")
+        from qoco.interface import algebra_available
+        if not algebra_available('cuda'):
+            raise ImportError("qoco was not built with CUDA support")
+
+        self._data = data
+        ds = _piqp_native_data(data)   # shared-pattern sparse view
+        B, n, m, p = ds.B, ds.n, ds.m, ds.p
+        self._B, self._n, self._m, self._p = B, n, m, p
+
+        # Which constraint sides exist for the whole batch (mirrors cuClarabel;
+        # absent sides stay None in the result).
+        self._has_eq = p > 0
+        self._has_gu = ds.G is not None and ds.h_u is not None
+        self._has_gl = ds.G is not None and ds.h_l is not None
+        self._has_xu = ds.x_u is not None
+        self._has_xl = ds.x_l is not None
+
+        def _row(v, i):
+            return None if v is None else np.asarray(v[i], dtype=np.float64)
+
+        P_blocks, eq_blocks, b_parts, nn_blocks, h_parts = [], [], [], [], []
+        zero_dims = np.empty(B, dtype=np.int64)
+        nn_dims = np.empty(B, dtype=np.int64)
+        self._nn_rows = []   # per-member ordered (side, orig_row) list
+
+        for i in range(B):
+            P_i = ds.P.to_scipy_csc(i).tocsr().astype(np.float64)   # full symmetric
+            A_eq_i = ds.A.to_scipy_csc(i).tocsr().astype(np.float64) if ds.A is not None else None
+            G_i = ds.G.to_scipy_csc(i).tocsr().astype(np.float64) if ds.G is not None else None
+            # Reuse the cuClarabel member stack; A_i = [A_eq; finite nonneg rows].
+            A_i, b_i, zd, nn_rows = _clarabel_member_stack(
+                P_i, A_eq_i, _row(ds.b, i), G_i,
+                _row(ds.h_l, i), _row(ds.h_u, i),
+                _row(ds.x_l, i), _row(ds.x_u, i), n)
+            P_blocks.append(P_i)
+            # Split the equality (zero-cone) rows from the non-negative rows:
+            # qoco keeps them in separate A/b and G/h arguments.
+            eq_blocks.append(A_i[:zd])
+            b_parts.append(b_i[:zd])
+            nn_blocks.append(A_i[zd:])
+            h_parts.append(b_i[zd:])
+            zero_dims[i] = zd
+            nn_dims[i] = len(nn_rows)
+            self._nn_rows.append(nn_rows)
+
+        self._zero_dims = zero_dims
+        self._nn_dims = nn_dims
+        self._n_big = B * n
+        self._p_big = int(zero_dims.sum())
+        self._m_big = int(nn_dims.sum())
+
+        # qoco wants only the upper triangle of P (csc).
+        self._P = sp.triu(
+            sp.block_diag(P_blocks, format='csc'), format='csc').astype(np.float64)
+        self._c = np.ascontiguousarray(ds.c, dtype=np.float64).reshape(-1)
+
+        if self._p_big:
+            self._A = sp.block_diag(eq_blocks, format='csc').astype(np.float64)
+            self._b = np.concatenate(b_parts)
+        else:
+            self._A = None
+            self._b = None
+
+        if self._m_big:
+            self._G = sp.block_diag(nn_blocks, format='csc').astype(np.float64)
+            self._h = np.concatenate(h_parts)
+        else:
+            self._G = None
+            self._h = None
+
+    @nvtx.annotate("qoco-gpu::setup", color=SOLVER_COLORS["qoco-gpu"])
+    def setup(self) -> None:
+        import qoco
+        self._solver = qoco.QOCO(algebra='cuda')
+        # qoco.setup is positional (see qoco-gpu-benchmarks/solvers.py): the
+        # single non-negative orthant has dimension l = m_big, nsoc = 0.
+        self._solver.setup(
+            self._n_big, self._m_big, self._p_big,
+            self._P, self._c,
+            self._A, self._b,
+            self._G, self._h,
+            self._m_big,    # l: nonneg orthant dim (all finite rows)
+            0,              # nsoc
+            None,           # q (SOC dims)
+            abstol=self.tol_abs, reltol=self.tol_abs,
+            max_iters=self.max_iter,
+            verbose=False,
+        )
+
+    @nvtx.annotate("qoco-gpu::solve", color=SOLVER_COLORS["qoco-gpu"])
+    def solve(self) -> None:
+        self._last = self._solver.solve()
+        # qoco-gpu queues work on the device; sync so the timed window covers
+        # the actual GPU solve (mirrors the cuClarabel wrapper).
+        cp.cuda.Device(0).synchronize()
+
+    def _collect_result(self) -> BatchedQPResult:
+        r = self._last
+        B, n, m, p = self._B, self._n, self._m, self._p
+
+        x = np.asarray(r.x, dtype=np.float64).reshape(B, n)
+        status = str(r.status)
+        n_iter = int(r.iters)
+        solved = ("solved" in status.lower())
+
+        # qoco reports the equality dual (y, aligned with A) and the cone dual
+        # (z, aligned with the stacked non-negative rows), both in canonical
+        # non-negative sign -- the lower sides were encoded as -G / -I rows so
+        # their dual is z_l / z_xl directly (no sign flip), exactly as in the
+        # cuClarabel wrapper.
+        y_full = np.asarray(getattr(r, 'y', None), dtype=np.float64).ravel() \
+            if (self._has_eq and getattr(r, 'y', None) is not None) else None
+        z_full = np.asarray(getattr(r, 'z', None), dtype=np.float64).ravel() \
+            if getattr(r, 'z', None) is not None else None
+
+        y = np.zeros((B, p)) if self._has_eq else None
+        z_u = np.zeros((B, m)) if self._has_gu else None
+        z_l = np.zeros((B, m)) if self._has_gl else None
+        z_xu = np.zeros((B, n)) if self._has_xu else None
+        z_xl = np.zeros((B, n)) if self._has_xl else None
+        side_to_arr = {"u": z_u, "l": z_l, "xu": z_xu, "xl": z_xl}
+
+        # Walk the equality block and the non-negative block independently:
+        # qoco keeps the two duals in separate y / z arrays (cuClarabel
+        # interleaves them in one conic dual), so the offsets are separate.
+        y_off = 0
+        z_off = 0
+        for i in range(B):
+            zd = int(self._zero_dims[i])
+            if y is not None and zd and y_full is not None:
+                y[i] = y_full[y_off:y_off + zd]
+            y_off += zd
+            nd = int(self._nn_dims[i])
+            if z_full is not None:
+                nn = z_full[z_off:z_off + nd]
+                for k, (side, row) in enumerate(self._nn_rows[i]):
+                    arr = side_to_arr[side]
+                    if arr is not None:
+                        arr[i, row] = nn[k]
+            z_off += nd
+
+        # One mega-solve -> one status shared by every member. The harness
+        # KKT check (when enabled) overrides these per-problem counts.
+        idx_bad = [] if solved else list(range(B))
+        return BatchedQPResult(
+            x=x,
+            setup_time_ms=0, solve_time_ms=0, solve_times_all=[],
+            n_optimal=B if solved else 0,
+            n_terminated=B if solved else 0,
+            total=B,
+            solver_name=self.name,
+            index_nonoptimal=idx_bad,
+            index_unterminated=idx_bad,
+            n_iter_max=n_iter,
+            y=y, z_u=z_u, z_l=z_l, z_xu=z_xu, z_xl=z_xl,
         )

@@ -44,6 +44,16 @@ so cross-B comparisons share the same problem family.
 This script only runs the benchmark and writes JSON. Run ``plot_results.py``
 on the resulting JSON to produce the figures.
 """
+
+import os
+# Set before JAX/XLA is imported (qpax pulls them in). PREALLOCATE=false stops
+# JAX from grabbing ~75% of the GPU up front, which otherwise starves the later
+# cuClarabel/cuDSS factorization and segfaults on the larger configs.
+# TF_CPP_MIN_LOG_LEVEL=3 raises XLA's C++ log threshold to FATAL only, muting the
+# noisy ERROR-level "xtile_compiler.cc ... Fusion/Computation" autotuning dumps.
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+
 import argparse
 import gc
 import json
@@ -103,14 +113,13 @@ SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
     "qpax",
-    # "cuclarabel",
-    # "qoco-gpu",
+    "piqp-dense",
+    "piqp-sparse", 
+    "cuclarabel",
+    "qoco-gpu",
     # "moreau-torch",
     # "qpth",
     # "moreau-jax",
-    # "piqp-dense",
-    "piqp-sparse",
-    
 ]
 
 _COL_WIDTH = 10 + 2 + 10 + 2 + 5 + 2 + 13
