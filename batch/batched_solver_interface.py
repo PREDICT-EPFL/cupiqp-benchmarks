@@ -1600,6 +1600,37 @@ class CuClarabelBatchedSolver(BatchedQPSolver):
         self._zero_dims = zero_dims
         self._nn_dims = nn_dims
 
+        # Group the cones. The block_diag stack lays the rows out per member as
+        # [Zero_0, Nonneg_0, Zero_1, Nonneg_1, ...], which forces a 2*B-long
+        # cone list. Clarabel's CompositeCone walks that list on the host every
+        # IPM iteration, so per-iteration cost grew linearly with the batch
+        # size B. Reorder the rows into two contiguous blocks
+        # [all Zero rows ; all Nonneg rows] so a single ZeroConeT plus a single
+        # NonnegativeConeT covers the whole batch (O(1) cones). This is a pure
+        # row permutation: it changes neither the problem nor the block-diagonal
+        # KKT structure, and the dual is un-permuted in _collect_result so the
+        # per-member unpacking there is reused verbatim.
+        total_zero = int(zero_dims.sum())
+        total_nn = int(nn_dims.sum())
+        row_perm = np.empty(total_zero + total_nn, dtype=np.int64)
+        orig_off = 0
+        zpos = 0
+        npos = total_zero
+        for i in range(B):
+            zd = int(zero_dims[i])
+            nd = int(nn_dims[i])
+            row_perm[zpos:zpos + zd] = np.arange(orig_off, orig_off + zd)
+            zpos += zd
+            orig_off += zd
+            row_perm[npos:npos + nd] = np.arange(orig_off, orig_off + nd)
+            npos += nd
+            orig_off += nd
+        A_big = A_big[row_perm]
+        b_big = b_big[row_perm]
+        self._row_perm = row_perm
+        self._total_zero = total_zero
+        self._total_nn = total_nn
+
         def _to_gpu_csr(M):
             G = gpu_csr_matrix(M)
             G.indices = G.indices.astype(cp.int32)
@@ -1641,17 +1672,15 @@ class CuClarabelBatchedSolver(BatchedQPSolver):
         jl.b = pyext.cupy_to_cuvector(
             jl.Float64, int(self._bgpu.data.ptr), self._bgpu.size)
 
-        # Build the per-member [Zero; Nonneg] cone list on the Julia side from
-        # the two size arrays (one loop in Julia rather than B*2 seval calls).
-        jl.zero_dims = self._zero_dims
-        jl.nn_dims = self._nn_dims
-        jl.seval("""
+        # Two grouped cones (see the row reordering in _prepare_data): the rows
+        # are laid out [all Zero ; all Nonneg], so one ZeroConeT plus one
+        # NonnegativeConeT covers the whole batch -- O(1) cones rather than the
+        # O(B)-long list whose host-side bookkeeping made each IPM iteration
+        # scale linearly with B.
+        jl.seval(f"""
             cones = Clarabel.SupportedCone[]
-            for i in 1:length(zero_dims)
-                zd = Int(zero_dims[i]); nd = Int(nn_dims[i])
-                zd > 0 && push!(cones, Clarabel.ZeroConeT(zd))
-                nd > 0 && push!(cones, Clarabel.NonnegativeConeT(nd))
-            end
+            {self._total_zero} > 0 && push!(cones, Clarabel.ZeroConeT({self._total_zero}))
+            {self._total_nn} > 0 && push!(cones, Clarabel.NonnegativeConeT({self._total_nn}))
         """)
 
         jl.seval(f"""
@@ -1685,6 +1714,12 @@ class CuClarabelBatchedSolver(BatchedQPSolver):
                        dtype=np.float64).reshape(B, n)
         z = np.asarray(jl.seval("Array(solver.solution.z)"),
                        dtype=np.float64).ravel()
+        # The solver returns z in grouped-cone order [all Zero ; all Nonneg];
+        # scatter it back to the original per-member [Zero_i; Nonneg_i] order so
+        # the block-by-block unpacking below lines up unchanged.
+        z_orig = np.empty_like(z)
+        z_orig[self._row_perm] = z
+        z = z_orig
         status = str(jl.seval("string(solver.solution.status)"))
         n_iter = int(jl.seval("solver.solution.iterations"))
         solved = ("solved" in status.lower())
