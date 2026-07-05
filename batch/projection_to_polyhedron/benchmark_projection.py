@@ -56,6 +56,7 @@ import nvtx
 from batched_solver_interface import (
     CupiqpDenseBatchedSolver,
     CupiqpSparseBatchedSolver,
+    CupiqpSparseStackedBatchedSolver,
     QpaxBatchedSolver,
     CuClarabelBatchedSolver,
     QocoGpuBatchedSolver,
@@ -72,18 +73,20 @@ def _nvtx_color(solver_name: str) -> str:
 
 
 _SOLVER_CLASSES = {
-    "cupiqp-dense":         CupiqpDenseBatchedSolver,
-    "cupiqp-sparse":        CupiqpSparseBatchedSolver,
-    "qpax":                 QpaxBatchedSolver,
-    "cuclarabel":           CuClarabelBatchedSolver,
-    "qoco-gpu":             QocoGpuBatchedSolver,
-    "piqp-dense":           PiqpDenseCpuSingleSolver,
-    "piqp-sparse":          PiqpSparseCpuSingleSolver,
+    "cupiqp-dense":          CupiqpDenseBatchedSolver,
+    "cupiqp-sparse":         CupiqpSparseBatchedSolver,
+    "cupiqp-sparse-stacked": CupiqpSparseStackedBatchedSolver,
+    "qpax":                  QpaxBatchedSolver,
+    "cuclarabel":            CuClarabelBatchedSolver,
+    "qoco-gpu":              QocoGpuBatchedSolver,
+    "piqp-dense":            PiqpDenseCpuSingleSolver,
+    "piqp-sparse":           PiqpSparseCpuSingleSolver,
 }
 
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
+    "cupiqp-sparse-stacked",
     "qpax",
     "piqp-dense",
     "piqp-sparse",
@@ -96,7 +99,8 @@ SOLVER_NAMES = [
 # cuclarabel and qoco-gpu normalize their input back to sparse internally
 # (``_piqp_native_data``), so routing them through a dense view would waste a
 # multi-GB round-trip -- they belong in the sparse set.
-SPARSE_SOLVERS = {"cupiqp-sparse", "piqp-sparse", "cuclarabel", "qoco-gpu"}
+SPARSE_SOLVERS = {"cupiqp-sparse", "cupiqp-sparse-stacked", "piqp-sparse",
+                  "cuclarabel", "qoco-gpu"}
 
 # Width for aligning the "[solver-name]" prefix in per-run log lines.
 _NAME_WIDTH = max(len(s) for s in _SOLVER_CLASSES)

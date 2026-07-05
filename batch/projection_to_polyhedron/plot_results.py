@@ -21,6 +21,10 @@ import numpy as np
 FORCE_ITER_BREAK = False
 
 
+# Left-to-right / legend order: the batched GPU solvers first
+# (cupiqp-dense, cupiqp-sparse, qpax), then the CPU baselines
+# (piqp-dense, piqp-sparse), and finally the block-diagonal "stacked" mega-QP
+# solvers (cupiqp-sparse-stacked, cuclarabel, qoco-gpu).
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
@@ -29,35 +33,71 @@ SOLVER_NAMES = [
     # "qpth",  # retained in style tables for historical results
     "piqp-dense",
     "piqp-sparse",
+    "cupiqp-sparse-stacked",
+    "cuclarabel",
+    "qoco-gpu",
 ]
 
 _PLOT_COLORS = {
-    "cupiqp-dense":      "#1f77b4",
-    "cupiqp-sparse":     "#d62728",
-    "cupiqp-multistage": "#9467bd",   # not used in this benchmark
-    "qpax":              "gray",
-    "qpth":              "lightgray",
-    "moreau-torch":      "darkgray",
-    "moreau-jax":        "dimgray",
-    "cuclarabel":        "orange",   # orange
-    "qoco-gpu":          "olivedrab",   # olive
-    "piqp-sparse":       "darkred",
-    "piqp-dense":        "navy",
+    "cupiqp-dense":          "#1f77b4",
+    "cupiqp-sparse":         "#d62728",
+    "cupiqp-sparse-stacked": "#2ca02c",
+    "cupiqp-multistage":     "#9467bd",   # not used in this benchmark
+    "qpax":                  "gray",
+    "qpth":                  "lightgray",
+    "moreau-torch":          "darkgray",
+    "moreau-jax":            "dimgray",
+    "cuclarabel":            "orange",   # orange
+    "qoco-gpu":              "olivedrab",   # olive
+    "piqp-sparse":           "darkred",
+    "piqp-dense":            "navy",
 }
 
 _ALPHA = 1.0
 _PLOT_MARKERS = {
-    "cupiqp-dense":  "o",
-    "cupiqp-sparse": "P",
-    "qpax":          "s",
-    "qpth":          "^",
-    "moreau-torch":  "D",
-    "moreau-jax":    "*",
-    "cuclarabel":    "v",
-    "qoco-gpu":      "X",
-    "piqp-sparse":   "<",
-    "piqp-dense":    ">",
+    "cupiqp-dense":          "o",
+    "cupiqp-sparse":         "P",
+    "cupiqp-sparse-stacked": "p",
+    "qpax":                  "s",
+    "qpth":                  "^",
+    "moreau-torch":          "D",
+    "moreau-jax":            "*",
+    "cuclarabel":            "v",
+    "qoco-gpu":              "X",
+    "piqp-sparse":           "<",
+    "piqp-dense":            ">",
 }
+
+# Solver categories -> bar hatch. The CPU baselines and the block-diagonal
+# "stacked" mega-QP solvers each get a distinct hatch so they read as a group
+# at a glance; the native batched GPU solvers stay unhatched.
+_CPU_SOLVERS = {"piqp-dense", "piqp-sparse"}
+_STACKED_SOLVERS = {"cupiqp-sparse-stacked", "cuclarabel", "qoco-gpu"}
+
+# Color of the hatch strokes. In matplotlib a patch's hatch takes the patch's
+# edgecolor, so this doubles as the thin between-bar separator color.
+_HATCH_COLOR = "white"
+
+
+def _hatch_for(name: str):
+    """Hatch pattern for a solver's bars (None = solid)."""
+    if name in _CPU_SOLVERS:
+        return "//"
+    if name in _STACKED_SOLVERS:
+        return "\\\\"
+    return None
+
+
+# Legend text: internal solver key -> reader-facing label.
+_DISPLAY_LABELS = {
+    "cupiqp-sparse-stacked": "cupiqp-sparse (stacked)",
+    "cuclarabel": "cuclarabel (stacked)",
+    "qoco-gpu": "qoco-gpu (stacked)",
+}
+
+
+def _label_for(name: str) -> str:
+    return _DISPLAY_LABELS.get(name, name)
 
 
 def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
@@ -81,6 +121,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         "legend.fontsize": 14,
         "xtick.labelsize": 16,
         "ytick.labelsize": 16,
+        "hatch.linewidth": 0.5,   # thinner hatch strokes on the category bars
     })
 
     n_ineq = params.get("n_inequalities", params.get("n_facets"))
@@ -219,7 +260,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     ax_time.set_xticklabels([str(B) for B in batch_sizes])
     ax_time.tick_params(labelbottom=True)
 
-    _bar_kw = dict(edgecolor="white", linewidth=0.6, alpha=_ALPHA)
+    _bar_kw = dict(edgecolor=_HATCH_COLOR, linewidth=0.6, alpha=_ALPHA)
     _err_kw = dict(capsize=2, lw=0.8, ecolor="#444444")
 
     # ---- top subplot: solve time bars (unchanged) ---------------------
@@ -232,7 +273,8 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
             positions, median, bar_width,
             yerr=np.where(np.isfinite(stderr), np.abs(stderr), 0.0),
             color=_color_map.get(name, "k"),
-            label=name,
+            hatch=_hatch_for(name),
+            label=_label_for(name),
             error_kw=_err_kw,
             **_bar_kw,
         )
@@ -288,7 +330,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
                 linewidth=0.6,
                 s=100,
                 alpha=_ALPHA,
-                label=name,
+                label=_label_for(name),
             )
 
     # Bottom subplot owns the x ticks/label.
@@ -337,7 +379,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     # fig2.suptitle(title, fontsize=13)
 
     B = np.array(batch_sizes)
-    for name in results:
+    for name in [k for k in _ordered_keys if k in results]:
         tp = np.array(results[name]["throughput"])
         tp_se = np.array(results[name]["throughput_stderr"])
         if np.all(np.isnan(tp)):
@@ -346,7 +388,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
             B, tp, yerr=tp_se,
             color=_color_map.get(name, "k"),
             marker=_PLOT_MARKERS.get(name, "o"),
-            linewidth=1.5, markersize=5, capsize=2, label=name,
+            linewidth=1.5, markersize=5, capsize=2, label=_label_for(name),
         )
     ax2.set_xlabel(r"Batch size $B$")
     ax2.set_ylabel(r"Throughput (QPs/s)")

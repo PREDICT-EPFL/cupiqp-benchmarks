@@ -347,6 +347,116 @@ class CupiqpSparseBatchedSolver(CupiqpBatchedSolverBase):
         )
 
 
+def _stack_block_diag(mat: UniformBatchedCsrMatrixHost) -> UniformBatchedCsrMatrixHost:
+    """Stack a shared-pattern batch into one block-diagonal CSR (batch size 1).
+
+    The ``B`` matrices ``M_0, ..., M_{B-1}`` (each sharing the pattern ``(m, n)``)
+    become the single ``(B*m, B*n)`` block-diagonal matrix
+    ``diag(M_0, ..., M_{B-1})``, returned as a ``UniformBatchedCsrMatrixHost``
+    with batch size 1. Because every block reuses the same pattern, the stacked
+    indptr / indices are built by shifting the shared pattern per block, and the
+    stacked values are just the per-block value rows laid end to end.
+    """
+    B = mat.batch_size
+    m, n = mat.shape
+    nnz = mat.nnz
+    offsets = np.arange(B)
+    # Each block appends nnz nonzeros to the running indptr and shifts its
+    # columns right by n (block i occupies rows [i*m, (i+1)*m), cols [i*n,...)).
+    block_indptr = mat.indptr[1:][None, :] + offsets[:, None] * nnz    # (B, m)
+    indptr = np.empty(B * m + 1, dtype=np.int32)
+    indptr[0] = 0
+    indptr[1:] = block_indptr.reshape(-1)
+    indices = (mat.indices[None, :] + offsets[:, None] * n).reshape(-1).astype(np.int32)
+    pattern = sp.csr_matrix(
+        (np.zeros(B * nnz), indices, indptr), shape=(B * m, B * n))
+    return UniformBatchedCsrMatrixHost(pattern=pattern, values=mat.values.reshape(1, B * nnz))
+
+
+class CupiqpSparseStackedBatchedSolver(BatchedQPSolver):
+    """cuPIQP sparse solver on the block-diagonal *stack* of the batch.
+
+    Rather than the native batched API (``B`` problems sharing one pattern,
+    solved together), this concatenates the whole batch into a single large QP
+    whose ``P`` and ``G`` are block-diagonal:
+
+        min  0.5 x^T diag(P_0..P_{B-1}) x + [c_0; ...; c_{B-1}]^T x
+        s.t. diag(G_0..G_{B-1}) x <= [h_u_0; ...; h_u_{B-1}]
+
+    with ``x = [x_0; ...; x_{B-1}]``. It is handed to cuPIQP as one sparse
+    problem (batch size 1). Use it to compare the "one big sparse solve"
+    formulation against the batched path on the same data.
+    """
+
+    @property
+    def name(self) -> str:
+        return "cupiqp-sparse-stacked"
+
+    def _prepare_data(
+        self, data: Union[DenseBatchedQPDataHost, SparseBatchedQPDataHost],
+    ) -> None:
+        if not _CUPIQP_AVAILABLE:
+            raise ImportError("cupiqp is required for CupiqpSparseStackedBatchedSolver")
+        if isinstance(data, DenseBatchedQPDataHost):
+            data = data.to_sparse()
+        self._data = data
+
+        def _stack_mat(mat):
+            return _stack_block_diag(mat).to_cupiqp_sparse_format() if mat is not None else None
+
+        def _stack_vec(v):
+            return cp.array(v.reshape(1, -1)) if v is not None else None
+
+        self._setup_kwargs = dict(
+            P=_stack_mat(data.P), c=_stack_vec(data.c),
+            A=_stack_mat(data.A), b=_stack_vec(data.b),
+            G=_stack_mat(data.G), h_l=_stack_vec(data.h_l), h_u=_stack_vec(data.h_u),
+            x_l=_stack_vec(data.x_l), x_u=_stack_vec(data.x_u),
+        )
+
+    @nvtx.annotate("cupiqp-sparse-stacked::setup", color=SOLVER_COLORS["cupiqp"])
+    def setup(self) -> None:
+        import cupiqp
+        self._solver = cupiqp.SparseSolver(dtype=self.dtype)
+        self._solver.settings.max_iter = self.max_iter
+        self._solver.settings.eps_abs = self.tol_abs
+        self._solver.settings.eps_rel = 1e-10   # TODO: to be tuned
+        self._solver.settings.verbose = False
+        self._solver.setup(**self._setup_kwargs)
+
+    @nvtx.annotate("cupiqp-sparse-stacked::solve", color=SOLVER_COLORS["cupiqp"])
+    def solve(self) -> None:
+        self._solver.solve()
+        cp.cuda.Device(0).synchronize()
+
+    def _collect_result(self) -> BatchedQPResult:
+        from cupiqp import Status as CupiqpStatus
+        B, n = self._data.B, self._data.n
+        r = self._solver.result
+
+        # One stacked problem: a single status governs the whole batch. If the
+        # stack is solved, every embedded sub-problem is solved; likewise for
+        # any recognized terminal status.
+        status = int(cp.asnumpy(r.info._status_value)[0])
+        solved = status == CupiqpStatus.CUPIQP_SOLVED.value
+        terminated = status in {
+            CupiqpStatus.CUPIQP_SOLVED.value,
+            CupiqpStatus.CUPIQP_PRIMAL_INFEASIBLE.value,
+            CupiqpStatus.CUPIQP_DUAL_INFEASIBLE.value,
+        }
+        return BatchedQPResult(
+            x=cp.asnumpy(r.x).reshape(B, n),
+            setup_time_ms=0, solve_time_ms=0, solve_times_all=[],
+            n_optimal=B if solved else 0,
+            n_terminated=B if terminated else 0,
+            total=B,
+            solver_name=self.name,
+            index_nonoptimal=[] if solved else list(range(B)),
+            index_unterminated=[] if terminated else list(range(B)),
+            n_iter_max=int(r.info.iter.max()),
+        )
+
+
 # ======================================================================
 # qpax
 # ======================================================================
