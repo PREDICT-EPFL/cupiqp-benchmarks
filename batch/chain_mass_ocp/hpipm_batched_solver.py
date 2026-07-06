@@ -3,9 +3,10 @@ HPIPM reference solver for the batched chain-of-mass benchmark.
 
 HPIPM is a CPU optimal-control QP solver. It has no batch mode, so this wrapper
 runs it serially over the batch: it allocates the OCP workspace once, then loops
-over the B problems, re-setting only the stage-0 state bounds (the initial state
-``x0``) before each solve. It is included as a trusted correctness reference, not
-as a parallel batched competitor; expect its time to scale roughly linearly in B.
+over the B problems, re-setting the per-element stage costs ``Q, R`` and the
+stage-0 state bounds (the initial state ``x0``) before each solve. It is included
+as a trusted correctness reference, not as a parallel batched competitor; expect
+its time to scale roughly linearly in B.
 
 The wrapper subclasses the shared :class:`BatchedQPSolver` so it shares the exact
 timing methodology with the GPU solvers, and returns the flat stacked primal
@@ -84,8 +85,8 @@ class HpipmOcpBatchedSolver(BatchedQPSolver):
         for k in range(N):
             qp.set("A", spec.Ad, k)
             qp.set("B", spec.Bd, k)
-            qp.set("Q", spec.Q, k)
-            qp.set("R", spec.R, k)
+        # Stage costs Q, R are per-element (set inside solve()); only the shared
+        # dynamics and terminal cost are set here, once.
         qp.set("Q", spec.QN, N)
 
         Jbx = np.eye(nx)
@@ -134,6 +135,11 @@ class HpipmOcpBatchedSolver(BatchedQPSolver):
         qp, sol, solver = self._qp, self._sol, self._solver
 
         for i in range(B):
+            # Per-element stage costs and initial state.
+            Qi, Ri = spec.Q[i], spec.R[i]
+            for k in range(N):
+                qp.set("Q", Qi, k)
+                qp.set("R", Ri, k)
             x0_i = spec.x0[i]
             qp.set("lbx", x0_i, 0)
             qp.set("ubx", x0_i, 0)

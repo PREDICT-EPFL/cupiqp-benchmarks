@@ -3,10 +3,11 @@ cuPIQP OCP-solver wrapper for the batched chain-of-mass benchmark.
 
 :class:`CupiqpOcpBatchedSolver` drives ``cupiqp.OcpSolver`` -- the structure-
 exploiting optimal-control backend -- with a native batch axis (``batch_size =
-B``). It declares the OCP dimensions once, fills in the shared per-stage matrices
-(broadcast across the batch) and the per-element initial states, solves, and
-reconstructs the flat stacked primal solution ``z = [x_0; u_0; ...; x_N]`` so it
-can be compared against the other solvers and against HPIPM.
+B``). It declares the OCP dimensions once, fills in the shared dynamics and
+terminal cost (broadcast across the batch) together with the per-element stage
+weights ``Q, R`` and initial states, solves, and reconstructs the flat stacked
+primal solution ``z = [x_0; u_0; ...; x_N]`` so it can be compared against the
+other solvers and against HPIPM.
 
 It subclasses the shared :class:`BatchedQPSolver` so it reuses the exact same
 timing methodology (setup once, warm-up, ``n_repeats`` timed solves).
@@ -56,14 +57,15 @@ class CupiqpOcpBatchedSolver(BatchedQPSolver):
         # Keep the flat data for shape/layout metadata and validation.
         self._data = data
         spec = self._spec
-        # Per-stage matrices are shared across the batch -> unbatched cupy arrays
-        # (broadcast inside OcpSolver). x0 is per-element -> (B, nx).
+        # Dynamics and the terminal cost are shared across the batch -> unbatched
+        # cupy arrays (broadcast inside OcpSolver). The stage costs Q, R and the
+        # initial state x0 are per-element -> leading batch axis of size B.
         self._Ad = cp.asarray(spec.Ad)
         self._Bd = cp.asarray(spec.Bd)
-        self._Q = cp.asarray(spec.Q)
-        self._R = cp.asarray(spec.R)
-        self._QN = cp.asarray(spec.QN)
-        self._x0 = cp.asarray(spec.x0)
+        self._Q = cp.asarray(spec.Q)      # (B, nx, nx)
+        self._R = cp.asarray(spec.R)      # (B, nu, nu)
+        self._QN = cp.asarray(spec.QN)    # (nx, nx), shared
+        self._x0 = cp.asarray(spec.x0)    # (B, nx)
         nx, nu = spec.nx, spec.nu
         self._lbx = cp.full(nx, -spec.nx_max)
         self._ubx = cp.full(nx, spec.nx_max)
@@ -87,7 +89,9 @@ class CupiqpOcpBatchedSolver(BatchedQPSolver):
                 idxbx=list(range(nx)), idxbu=list(range(nu)),
                 batch_size=spec.B)
 
-        # Per-stage dynamics, cost, and box bounds (broadcast across the batch).
+        # Per-stage dynamics and box bounds are broadcast across the batch; the
+        # stage costs Q, R are batched (B, nx, nx) / (B, nu, nu) so each problem
+        # gets its own perturbed weights (same across its stages).
         for k in range(N):
             s.set("A", k, self._Ad)
             s.set("B", k, self._Bd)

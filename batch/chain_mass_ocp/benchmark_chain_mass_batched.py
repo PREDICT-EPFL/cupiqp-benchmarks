@@ -3,14 +3,18 @@ Run the batched chain-of-mass OCP-QP benchmark and save JSON.
 
 This compares cuPIQP's structure-exploiting OCP solver (``cupiqp-ocp``) against
 the generic sparse GPU solver (``cupiqp-sparse``) on a batch of chain-of-mass
-optimal-control QPs that share dynamics/cost/bounds and differ only in their
-initial state. HPIPM (CPU, run serially) is included as a trusted correctness
+optimal-control QPs that share dynamics/terminal-cost/bounds and are perturbed
+per element in their stage cost weights ``Q, R`` and their initial state.
+HPIPM (CPU, run serially) is included as a trusted correctness
 reference; the GPU solvers' primal solutions are compared against it (absolute
 and relative), and no KKT residual check is run.
 
-The outer loop is batch size; the inner loop is solver. All batch sizes are
-prefixes of the largest one, so cross-B comparisons share the same problem
-family. This script only runs the benchmark and writes JSON; run
+The batch is not generated here: it is loaded from a ``.npz`` dataset produced by
+``generate_chain_mass_dataset.py`` (pass ``--data-file``), which is the canonical
+source of the problem family and carries M, N, the seed, and the perturbation
+settings. The outer loop is batch size; the inner loop is solver. All batch sizes
+are prefixes of the dataset's ``B_max``, so cross-B comparisons share the same
+problem family. This script only runs the benchmark and writes JSON; run
 ``plot_results.py`` on the JSON to produce the figures.
 """
 
@@ -35,8 +39,8 @@ import numpy as np
 import nvtx
 
 from batched_solver_interface import CupiqpSparseBatchedSolver
-from typedef import SparseBatchedQPDataHost, UniformBatchedCsrMatrixHost
-from chain_mass_batched_problem import generate_batched_chain_mass, OcpBatchSpec
+from chain_mass_batched_problem import (
+    OcpBatchSpec, load_chain_mass_dataset, build_batched_chain_mass_data)
 from ocp_batched_solver import CupiqpOcpBatchedSolver
 from hpipm_batched_solver import HpipmOcpBatchedSolver
 from piqp_batched_solver import PiqpMultistageBatchedSolver
@@ -53,28 +57,7 @@ _FLAT_SOLVERS = {
     "cupiqp-sparse": CupiqpSparseBatchedSolver,
     "piqp-multistage": PiqpMultistageBatchedSolver,
 }
-SOLVER_NAMES = ["cupiqp-ocp", "cupiqp-sparse", "piqp-multistage", "hpipm"]
-
-
-def _slice_batch(data: SparseBatchedQPDataHost, spec: OcpBatchSpec, B: int):
-    """Take the leading ``B`` problems of a batch (same shared sparsity)."""
-    if B > spec.B:
-        raise ValueError(f"B={B} exceeds generated batch {spec.B}.")
-    data_B = SparseBatchedQPDataHost(
-        P=UniformBatchedCsrMatrixHost(pattern=data.P.pattern, values=data.P.values[:B]),
-        c=data.c[:B],
-        A=UniformBatchedCsrMatrixHost(pattern=data.A.pattern, values=data.A.values[:B]),
-        b=data.b[:B],
-        G=None, h_l=None, h_u=None,
-        x_l=data.x_l[:B], x_u=data.x_u[:B],
-    )
-    spec_B = OcpBatchSpec(
-        N=spec.N, nx=spec.nx, nu=spec.nu,
-        Ad=spec.Ad, Bd=spec.Bd, Q=spec.Q, R=spec.R, QN=spec.QN,
-        nx_max=spec.nx_max, nu_max=spec.nu_max,
-        x0=spec.x0[:B],
-    )
-    return data_B, spec_B
+SOLVER_NAMES = ["cupiqp-sparse", "cupiqp-ocp", "piqp-multistage", "hpipm"]
 
 
 def _make_solver(name: str, spec: OcpBatchSpec, tol: float, max_iter: int):
@@ -85,8 +68,61 @@ def _make_solver(name: str, spec: OcpBatchSpec, tol: float, max_iter: int):
     raise KeyError(f"Unknown solver {name!r}; valid: {SOLVER_NAMES}")
 
 
+def _gpu_memory_info():
+    """Snapshot GPU free/used memory, or None if CuPy/CUDA is unavailable.
+
+    Used only for diagnostics (spotting near-OOM runs and checking that cleanup
+    actually released memory). Never affects timing.
+    """
+    try:
+        import cupy as cp
+        free, total = cp.cuda.runtime.memGetInfo()
+        pool = cp.get_default_memory_pool()
+        return {
+            "cuda_free_bytes": int(free),
+            "cuda_total_bytes": int(total),
+            "cupy_pool_used_bytes": int(pool.used_bytes()),
+            "cupy_pool_total_bytes": int(pool.total_bytes()),
+        }
+    except Exception:
+        return None
+
+
+def _cleanup_after_solver():
+    """Best-effort GPU cleanup after one solver run.
+
+    Releases the memory that the CuPy and Torch allocator pools are willing to
+    give back, so the next solver in the sweep starts from a clean state and a
+    failure (including OOM) does not poison later runs. This does not destroy the
+    CUDA context. It runs outside the timed window, so it never affects setup or
+    solve timings.
+    """
+    gc.collect()
+    try:
+        import cupy as cp
+        cp.cuda.Device(0).synchronize()
+        cp.get_default_memory_pool().free_all_blocks()
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _run_one(name, data_B, spec_B, B, tol, max_iter, n_repeats):
-    """Run one solver on one batch size; return a raw record dict."""
+    """Run one solver on one batch size; return a raw record dict.
+
+    GPU cleanup runs in a finally block so a failure (including OOM) still frees
+    the allocator pools and does not penalize later solvers in the sweep.
+    """
+    mem_before = _gpu_memory_info()
+    solver = None
+    rec = None
     try:
         solver = _make_solver(name, spec_B, tol, max_iter)
         with nvtx.annotate(f"{name}::B={B}::full", color="gray"):
@@ -106,40 +142,76 @@ def _run_one(name, data_B, spec_B, B, tol, max_iter, n_repeats):
         print(f"  [{name:<14s}] B={B}: setup={r.setup_time_ms:8.1f}ms "
               f"solve={r.solve_time_ms:8.2f}ms iter={iter_str} "
               f"optimal={r.n_optimal:>5d}/{r.total:<5d}", flush=True)
-        return rec
     except Exception as e:
         print(f"  [{name:<14s}] B={B} skipped: {type(e).__name__}: {e}", flush=True)
         traceback.print_exc()
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        rec = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    finally:
+        solver = None
+        mem_after = _gpu_memory_info()
+        _cleanup_after_solver()
+        mem_after_cleanup = _gpu_memory_info()
+        rec["mem_before"] = mem_before
+        rec["mem_after"] = mem_after
+        rec["mem_after_cleanup"] = mem_after_cleanup
+    return rec
 
 
-def run_benchmark(M, N, batch_sizes, tol, max_iter, n_repeats, seed, solvers):
+def _free_mb(mem):
+    """Free GPU memory in MiB from a snapshot, or NaN if unavailable."""
+    if mem is None:
+        return float("nan")
+    return mem["cuda_free_bytes"] / (1024.0 ** 2)
+
+
+def run_benchmark(data_file, batch_sizes, tol, max_iter, n_repeats, solvers,
+                  reverse_order=False):
     if solvers is None:
         solvers = list(SOLVER_NAMES)
     B_max = max(batch_sizes)
 
-    nx, nu = 2 * M, M - 1
+    ds = load_chain_mass_dataset(Path(data_file))
+    meta = ds["meta"]
+    M, N = int(meta["M"]), int(meta["N"])
+    nx, nu = int(meta["nx"]), int(meta["nu"])
+    seed = int(meta.get("seed", -1))
+    weight_perturb = float(meta.get("weight_perturb", 0.0))
+    x0_bound_lo = float(meta.get("x0_bound_lo", 0.5))
+    x0_bound_hi = float(meta.get("x0_bound_hi", 1.5))
+
     print(f"Chain-of-mass batched OCP-QP: M={M} (nx={nx}, nu={nu}), N={N}, "
-          f"B_max={B_max}, seed={seed}")
+          f"dataset B_max={int(meta.get('B_max', -1))}, sweep B_max={B_max}, seed={seed}")
     print(f"  per-stage state dim nx={nx}, input dim nu={nu}, "
           f"flat dim D={N * (nx + nu) + nx}")
     print(f"  tol={tol}, max_iter={max_iter}, n_repeats={n_repeats}")
+    print(f"  weight_perturb={weight_perturb} (relative), "
+          f"x0 bound range=[{x0_bound_lo}, {x0_bound_hi}]")
+    print(f"  dataset file = {data_file}")
     print(f"  solvers: {solvers}\n")
 
-    data_max, spec_max = generate_batched_chain_mass(M, N, B_max, seed)
+    # Run HPIPM first when present, so it is the reference for the others. The
+    # remaining solvers keep their given order, or reversed for an
+    # order-sensitivity diagnostic (a fair benchmark should not depend on it).
+    others = [s for s in solvers if s != "hpipm"]
+    if reverse_order:
+        others = list(reversed(others))
+    ordered = [s for s in solvers if s == "hpipm"] + others
+    print(f"  solver run order: {ordered}"
+          f"{' (reversed)' if reverse_order else ''}\n")
 
     per_solver_raw = {name: {} for name in solvers}
     for B in batch_sizes:
         print(f"{'#' * 60}\n#  Batch size B = {B}\n{'#' * 60}")
-        data_B, spec_B = _slice_batch(data_max, spec_max, B)
-        # Run HPIPM first when present, so it is the reference for the others.
-        ordered = ([s for s in solvers if s == "hpipm"]
-                   + [s for s in solvers if s != "hpipm"])
+        data_B, spec_B = build_batched_chain_mass_data(ds, B)
         ref_x = None
         for name in ordered:
             with nvtx.annotate(f"sweep::B={B}", color="gray"):
                 rec = _run_one(name, data_B, spec_B, B, tol, max_iter, n_repeats)
             per_solver_raw[name][str(B)] = rec
+            fb, fac = _free_mb(rec.get("mem_before")), _free_mb(rec.get("mem_after_cleanup"))
+            if np.isfinite(fb) and np.isfinite(fac):
+                print(f"      gpu free: {fb:8.0f}MiB -> {fac:8.0f}MiB after cleanup",
+                      flush=True)
             if name == "hpipm" and rec.get("ok"):
                 ref_x = rec["x"]
             # Compute primal agreement vs the HPIPM reference (if available).
@@ -163,9 +235,22 @@ def run_benchmark(M, N, batch_sizes, tol, max_iter, n_repeats, seed, solvers):
                    throughput=[], throughput_stderr=[],
                    n_optimal=[], n_terminated=[], total=[], n_iter_max=[],
                    max_primal_abs_diff_vs_hpipm=[],
-                   max_primal_rel_diff_vs_hpipm=[])
+                   max_primal_rel_diff_vs_hpipm=[],
+                   cuda_free_before_mb=[], cuda_free_after_mb=[],
+                   cuda_free_after_cleanup_mb=[])
         for B in batch_sizes:
             rec = per_solver_raw[name].get(str(B))
+            # Memory diagnostics are recorded even for failed runs (an OOM shows
+            # up as low free memory). plot_results.py ignores these fields.
+            if rec is not None:
+                agg["cuda_free_before_mb"].append(_free_mb(rec.get("mem_before")))
+                agg["cuda_free_after_mb"].append(_free_mb(rec.get("mem_after")))
+                agg["cuda_free_after_cleanup_mb"].append(
+                    _free_mb(rec.get("mem_after_cleanup")))
+            else:
+                agg["cuda_free_before_mb"].append(float("nan"))
+                agg["cuda_free_after_mb"].append(float("nan"))
+                agg["cuda_free_after_cleanup_mb"].append(float("nan"))
             if rec is None or not rec.get("ok", False):
                 for k in ("solve_median", "solve_stderr", "setup_ms",
                           "throughput", "throughput_stderr"):
@@ -197,7 +282,10 @@ def run_benchmark(M, N, batch_sizes, tol, max_iter, n_repeats, seed, solvers):
 
     params = dict(M=int(M), N=int(N), nx=int(nx), nu=int(nu),
                   dim=int(N * (nx + nu) + nx), B_max=int(B_max), seed=int(seed),
-                  tol=float(tol), max_iter=int(max_iter), n_repeats=int(n_repeats))
+                  tol=float(tol), max_iter=int(max_iter), n_repeats=int(n_repeats),
+                  weight_perturb=float(weight_perturb),
+                  x0_bound_lo=float(x0_bound_lo), x0_bound_hi=float(x0_bound_hi),
+                  reverse_solver_order=bool(reverse_order))
     return results, batch_sizes, params
 
 
@@ -213,12 +301,14 @@ if __name__ == "__main__":
     default_json = here / "results" / "benchmark_chain_mass.json"
 
     p = argparse.ArgumentParser(
-        description="Run the batched chain-of-mass OCP-QP benchmark and save JSON.")
+        description="Run the batched chain-of-mass OCP-QP benchmark from a saved "
+                    "dataset and save JSON. Generate datasets with "
+                    "generate_chain_mass_dataset.py; plot with plot_results.py.")
+    p.add_argument("--data-file", dest="data_file", type=Path, required=True,
+                   help="Dataset .npz produced by generate_chain_mass_dataset.py "
+                        "(carries M, N, seed, and the perturbation settings).")
     p.add_argument("--save", type=Path, default=default_json,
                    help=f"Save results to this JSON file (default: {default_json}).")
-    p.add_argument("--num-masses", dest="num_masses", type=int, default=3,
-                   help="Number of masses M (state dim nx=2M, input dim nu=M-1).")
-    p.add_argument("--horizon", type=int, default=20, help="OCP horizon N.")
     p.add_argument("--batch-sizes", dest="batch_sizes", type=int, nargs="+",
                    default=[64, 128, 256, 512, 1024, 2048])
     p.add_argument("--solvers", nargs="+", default=None,
@@ -226,13 +316,16 @@ if __name__ == "__main__":
     p.add_argument("--tol", type=float, default=1e-6)
     p.add_argument("--max-iter", dest="max_iter", type=int, default=300)
     p.add_argument("--n-repeats", dest="n_repeats", type=int, default=10)
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--reverse-solver-order", dest="reverse_order",
+                   action="store_true",
+                   help="Reverse the (non-HPIPM) solver run order. Diagnostic: "
+                        "results should not depend on which GPU solver runs first.")
     args = p.parse_args()
 
     results, batch_sizes, params = run_benchmark(
-        M=args.num_masses, N=args.horizon, batch_sizes=args.batch_sizes,
+        data_file=args.data_file, batch_sizes=args.batch_sizes,
         tol=args.tol, max_iter=args.max_iter, n_repeats=args.n_repeats,
-        seed=args.seed, solvers=args.solvers,
+        solvers=args.solvers, reverse_order=args.reverse_order,
     )
     save_json(results, batch_sizes, params, args.save)
     print(f"To plot: python plot_results.py {args.save}")
