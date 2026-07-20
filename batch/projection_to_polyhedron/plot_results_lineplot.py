@@ -1,11 +1,9 @@
 """
 Plot the JSON output of ``benchmark_projection.py``.
 
-Reads a JSON file written by the benchmark and emits four PDFs alongside it:
+Reads a JSON file written by the benchmark and emits two PDFs alongside it:
 
-    <json_stem>_solve_time_lineplot.pdf      solve time vs batch size
     <json_stem>_max_iter.pdf                 IPM iteration count vs batch size
-    <json_stem>_throughput.pdf               log-log throughput vs batch size
     <json_stem>_solve_time_throughput.pdf    solve time + throughput, shared legend
 
 Usage:
@@ -294,16 +292,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         ax.spines["right"].set_visible(False)
         ax.spines["top"].set_visible(False)
 
-    # ---- Figure 1: solve time ----------------------------------------
-    fig1, ax_time = plt.subplots(figsize=(fig_w, 4.5))
-    _draw_solve_time(ax_time)
-    _inside_legend(ax_time)
-    fig1.tight_layout()
-    out_pdf_t = out_dir / f"{prefix}_solve_time_lineplot.pdf"
-    fig1.savefig(out_pdf_t, bbox_inches="tight")
-    print(f"Figure saved to {out_pdf_t}")
-
-    # ---- Figure 2: max IPM iteration count ---------------------------
+    # ---- Figure 1: max IPM iteration count ---------------------------
     # Single linear y-axis (no break). Solvers that don't expose per-problem
     # iter info (e.g. qpth) report n_iter_max == -1 across all batch sizes and
     # simply produce no line here (they still appear in the solve-time legend).
@@ -340,16 +329,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     fig_it.savefig(out_pdf_it, bbox_inches="tight")
     print(f"Figure saved to {out_pdf_it}")
 
-    # ---- Figure 3: throughput line plot ------------------------------
-    fig2, ax2 = plt.subplots(figsize=(fig_w, 4.5))
-    _draw_throughput(ax2)
-    _inside_legend(ax2)
-    fig2.tight_layout()
-    out_pdf_tp = out_dir / f"{prefix}_throughput.pdf"
-    fig2.savefig(out_pdf_tp, bbox_inches="tight")
-    print(f"Figure saved to {out_pdf_tp}")
-
-    # ---- Figure 4: solve time (left) + throughput (right), shared legend --
+    # ---- Figure 2: solve time (left) + throughput (right), shared legend --
     # Two log-y views side by side with one shared legend on top. Panels are
     # kept tight (roughly square) so the pair doesn't sprawl horizontally.
     fig_c, (axL, axR) = plt.subplots(1, 2, figsize=(12, 4.5))

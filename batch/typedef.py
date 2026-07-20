@@ -248,6 +248,9 @@ class BatchedQPResult:
     index_unterminated: np.ndarray # int indices of problems with no recognized terminal status
     solver_name: str         # name of the solver
     n_iter_max: int = -1     # max iteration count over the batch; -1 if solver does not expose it
+    n_iter_per_qp: Optional[np.ndarray] = None  # (total,) per-QP iteration counts; None if not exposed
+    update_time_ms: float = 0.0  # mean per-chunk update_data() time (pool/chunk benchmark); 0 otherwise
+    chunk_stats: Optional[list] = None  # per-chunk records (pool/chunk benchmark); None otherwise
 
     # Dual / slack solutions, one block per constraint side; None when the
     # solver does not expose them. Dims: p equalities, m general-ineq rows, n vars.

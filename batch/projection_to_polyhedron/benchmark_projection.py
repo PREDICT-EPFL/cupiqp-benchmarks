@@ -15,15 +15,21 @@ Data flow (the point of the sparse-dataset redesign):
 
     generate_projection_dataset.py  ->  <dataset>.npz   (canonical sparse source)
     benchmark_projection.py --data-file <dataset>.npz
-        -> load, slice leading B problems
+        -> load the whole pool of problems
+        -> at each batch size B, split the pool into pool//B chunks of B
+        -> set up the solver once, reuse it per chunk (cuPIQP value-update, or
+           a re-setup for solvers without a fast path); time only the solve and
+           average over chunks
         -> sparse solvers (cupiqp-sparse, piqp-sparse) receive SparseBatchedQPDataHost
         -> every other solver receives SparseBatchedQPDataHost.to_dense()
-        -> verification uses the same sparse G (batched matvec), never a stored dense A
+        -> quality is measured over the WHOLE pool: the independent KKT check
+           (batch/kkt_residuals.py) plus the sparse projection feasibility check,
+           both summed across chunks
 
 Solvers run in-process (no subprocess wrapping) so
 ``nsys profile python3 benchmark_projection.py ...`` captures the NVTX ranges.
-Outer loop is batch size, inner is solver; smaller batches are prefixes of
-larger ones so cross-B comparisons share the same problem family.
+Outer loop is batch size, inner is solver; every batch size covers the same
+pool, so cross-B comparisons share the same problem family.
 
 This script only runs the benchmark and writes JSON. Run ``plot_results.py`` on
 the resulting JSON to produce the figures.
@@ -58,6 +64,7 @@ from batched_solver_interface import (
     CupiqpSparseBatchedSolver,
     CupiqpSparseStackedBatchedSolver,
     QpaxBatchedSolver,
+    MoreauTorchBatchedSolver,
     CuClarabelBatchedSolver,
     QocoGpuBatchedSolver,
     PiqpDenseCpuSingleSolver,
@@ -77,12 +84,21 @@ _SOLVER_CLASSES = {
     "cupiqp-sparse":         CupiqpSparseBatchedSolver,
     "cupiqp-sparse-stacked": CupiqpSparseStackedBatchedSolver,
     "qpax":                  QpaxBatchedSolver,
+    "moreau-torch":          MoreauTorchBatchedSolver,
     "cuclarabel":            CuClarabelBatchedSolver,
     "qoco-gpu":              QocoGpuBatchedSolver,
     "piqp-dense":            PiqpDenseCpuSingleSolver,
     "piqp-sparse":           PiqpSparseCpuSingleSolver,
 }
 
+# Default solver set. qoco-gpu and moreau-torch are intentionally NOT here:
+# both are built against cuDSS 0.7.x, but this env pins cuDSS 0.8 (required by
+# cuPIQP via nvmath). Loading qoco on 0.8 aborts the whole process with an
+# uncatchable cuDSS error; moreau fails at setup ("cudssConfigSet UBATCH_INDEX
+# ... status 3") because 0.8 dropped that config enum. Both therefore run in a
+# SEPARATE conda env ("qoco") that has cuDSS 0.7; invoke them explicitly there
+# with --solvers qoco-gpu moreau-torch. They stay registered in _SOLVER_CLASSES
+# above so that explicit invocation still works.
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
@@ -91,7 +107,6 @@ SOLVER_NAMES = [
     "piqp-dense",
     "piqp-sparse",
     "cuclarabel",
-    "qoco-gpu",
 ]
 
 # Solvers that consume the sparse data directly. Every other solver receives a
@@ -111,6 +126,17 @@ _NAME_WIDTH = max(len(s) for s in _SOLVER_CLASSES)
 # IPM convergence is in the KKT residual, not the constraint residual, so the
 # post-solve checks are judged a bit looser than the solver.
 _VERIFY_TOL_FACTOR = 20.0
+
+# The independent, solver-agnostic KKT check (batch/kkt_residuals.py) scores
+# solution quality over the whole problem pool: a solution counts as optimal
+# iff its primal, dual, and duality-gap relative residuals are all at or below
+# the acceptance threshold. The complementarity residual is still computed and
+# reported (kkt_compl_max) but is EXCLUDED from the pass/fail verdict -- its
+# product normalization is too strict on degenerate / ill-conditioned active
+# sets. A primal-only result (a solver that returns no duals) is checked on
+# primal feasibility alone. The threshold is the solver tolerance itself
+# (``tol``, from --tol), so every solver is held to the accuracy that was
+# actually requested rather than a looser fixed bar.
 
 _USE_COLOR = sys.stdout.isatty()
 _BLUE = "\033[94m" if _USE_COLOR else ""
@@ -150,6 +176,21 @@ def load_dataset(path: Path) -> dict:
         }
 
 
+def _slice_sparse(ds: dict, start: int, stop: int) -> SparseBatchedQPDataHost:
+    """Build a ``SparseBatchedQPDataHost`` for problems ``[start, stop)``.
+
+    All problems share the one stored CSR pattern; only the per-problem value
+    rows and the dense ``c`` / ``h_u`` are sliced. No box or equality blocks.
+    """
+    return SparseBatchedQPDataHost(
+        P=UniformBatchedCsrMatrixHost(ds["P_pattern"], ds["P_values"][start:stop]),
+        c=ds["c"][start:stop],
+        G=UniformBatchedCsrMatrixHost(ds["G_pattern"], ds["G_values"][start:stop]),
+        h_u=ds["h_u"][start:stop],
+        h_l=None, A=None, b=None, x_l=None, x_u=None,
+    )
+
+
 def build_sparse_data(ds: dict, B: int):
     """Slice the leading ``B`` problems into a ``SparseBatchedQPDataHost``.
 
@@ -161,14 +202,7 @@ def build_sparse_data(ds: dict, B: int):
     if B > B_max:
         raise ValueError(f"B={B} exceeds dataset B_max={B_max}; regenerate the "
                          f"dataset with a larger --B-max.")
-    data = SparseBatchedQPDataHost(
-        P=UniformBatchedCsrMatrixHost(ds["P_pattern"], ds["P_values"][:B]),
-        c=ds["c"][:B],
-        G=UniformBatchedCsrMatrixHost(ds["G_pattern"], ds["G_values"][:B]),
-        h_u=ds["h_u"][:B],
-        h_l=None, A=None, b=None, x_l=None, x_u=None,
-    )
-    return data, ds["qs"][:B], ds["inside_mask"][:B]
+    return _slice_sparse(ds, 0, B), ds["qs"][:B], ds["inside_mask"][:B]
 
 
 # ----------------------------------------------------------------------
@@ -220,61 +254,105 @@ def _verify_projection(G, b, qs, x, q_inside, tol: float):
 # Single in-process solver run (NVTX-visible).
 # ----------------------------------------------------------------------
 
-def _run_one(solver_name: str, B: int, ds: dict,
-             tol: float, max_iter: int, n_repeats: int,
+def _run_one(solver_name: str, B: int, ds: dict, pool: int,
+             tol: float, tol_rel: float, max_iter: int, n_repeats: int,
              piqp_workers: int = None):
-    """Run one solver on one batch size for the projection problem.
+    """Run one solver at one batch size over the WHOLE problem pool.
 
-    Sparse solvers get the ``SparseBatchedQPDataHost`` directly; every other
-    solver gets a dense view of the same data. Verification always uses the
-    sparse ``G``.
+    The ``pool`` problems in the dataset are split into ``pool // B`` chunks of
+    exactly ``B``. The solver is set up once and each later chunk reuses that
+    setup (a value-only update for cuPIQP, a re-setup for solvers without a
+    fast path). The per-chunk update and solve are timed separately and each
+    averaged over chunks (``setup_time_ms`` once, ``update_time_ms`` and
+    ``solve_time_ms`` as means, ``chunk_total_ms = update + solve`` for the
+    streaming cost of one chunk). Solution quality -- the independent KKT check
+    plus the projection feasibility check -- is accumulated over every chunk,
+    so the reported failure counts span all ``pool // B * B`` problems, not
+    just the first B.
+
+    Sparse solvers get the ``SparseBatchedQPDataHost`` chunk directly; every
+    other solver gets a dense view of the same chunk. Verification always uses
+    the sparse ``G``.
     """
     cls = _SOLVER_CLASSES[solver_name]
     color = _nvtx_color(solver_name)
+    is_sparse = solver_name in SPARSE_SOLVERS
 
     try:
-        sparse_data, qs, q_inside = build_sparse_data(ds, B)
-        G = sparse_data.G
-        b = sparse_data.h_u
-        data_for_solver = (sparse_data if solver_name in SPARSE_SOLVERS
-                           else sparse_data.to_dense())
+        n_chunks = pool // B
+        if n_chunks < 1:
+            raise ValueError(f"B={B} exceeds pool size {pool}")
+        used = n_chunks * B
+        n_inequalities = int(ds["G_pattern"].shape[0])
 
-        kwargs = dict(tol_abs=tol, max_iter=max_iter)
+        # Stream chunks: build one B-sized slice on demand (dense view only for
+        # the non-sparse solvers) so the whole pool is never materialized.
+        def _chunk_fn(idx):
+            sd = _slice_sparse(ds, idx * B, (idx + 1) * B)
+            return sd if is_sparse else sd.to_dense()
+
+        # Per-chunk hook: run the sparse projection feasibility check on this
+        # chunk's slice and return integer tallies that benchmark_chunks sums
+        # across the whole pool. Reslices the (lightweight) sparse view so no
+        # dense G is built even when the solver ran on dense data.
+        def _hook(chunk_data, result, idx):
+            s = idx * B
+            sd = _slice_sparse(ds, s, s + B)
+            v = _verify_projection(sd.G, sd.h_u, ds["qs"][s:s + B], result.x,
+                                   ds["inside_mask"][s:s + B],
+                                   tol=_VERIFY_TOL_FACTOR * tol)
+            return {
+                "n_x_not_in_polytope": v["n_x_not_in_polytope"],
+                "n_q_inside_truth": v["n_q_inside_truth"],
+                "n_correct_inside_q": v["n_correct_inside_q"],
+            }
+
+        kwargs = dict(tol_abs=tol, tol_rel=tol_rel, max_iter=max_iter)
         if solver_name in ("piqp-sparse", "piqp-dense"):
             kwargs["num_workers"] = piqp_workers
         solver = cls(**kwargs)
-        with nvtx.annotate(f"{solver_name}::B={B}::full", color=color):
-            # kkt_tol=None: skip the generic KKT check, which would densify the
-            # sparse G (multi-GB at large B) and defeat the sparse redesign.
-            # Correctness comes from the projection-specific sparse check below.
-            r = solver.benchmark(data_for_solver, n_repeats, kkt_tol=None)
+        with nvtx.annotate(f"{solver_name}::B={B}::pool", color=color):
+            r, extra = solver.benchmark_chunks(
+                n_chunks, _chunk_fn, n_repeats=n_repeats,
+                kkt_tol=tol, per_chunk_hook=_hook)
 
-        v = _verify_projection(G, b, qs, r.x, q_inside,
-                               tol=_VERIFY_TOL_FACTOR * tol)
-
+        n_bad = int(extra.get("n_x_not_in_polytope", 0))
+        n_q_inside = int(extra.get("n_q_inside_truth", 0))
+        chunk_total_ms = float(r.solve_time_ms) + float(r.update_time_ms)
         rec = {
             "ok": True,
             "setup_time_ms": float(r.setup_time_ms),
+            "update_time_ms": float(r.update_time_ms),
             "solve_time_ms": float(r.solve_time_ms),
+            "chunk_total_ms": chunk_total_ms,
             "solve_times_all": [float(t) for t in r.solve_times_all],
             "n_optimal": int(r.n_optimal),
             "n_terminated": int(r.n_terminated),
             "total": int(r.total),
             "n_iter_max": int(r.n_iter_max),
-            "n_inequalities": b.shape[1],
-            **v,
+            "n_iter_per_qp": ([int(v) for v in r.n_iter_per_qp]
+                              if r.n_iter_per_qp is not None else None),
+            "n_inequalities": n_inequalities,
+            "n_chunks": n_chunks,
+            "B": int(used),
+            "n_x_not_in_polytope": n_bad,
+            "n_q_inside_truth": n_q_inside,
+            "n_correct_inside_q": int(extra.get("n_correct_inside_q", 0)),
+            "chunk_stats": r.chunk_stats,
         }
-        bw = max(len(str(B)), 3)
+        bw = max(len(str(used)), 3)
         iter_str = f"{r.n_iter_max:>3d}" if r.n_iter_max >= 0 else f"{'-':>3s}"
-        print(f"  [{solver_name:<{_NAME_WIDTH}s}] B={B}: "
+        term_str = (f"{r.n_terminated:>{bw}d}" if r.n_terminated >= 0
+                    else f"{'-':>{bw}s}")
+        print(f"  [{solver_name:<{_NAME_WIDTH}s}] B={B:<5d} x{n_chunks:<4d}chunks: "
               f"setup={r.setup_time_ms:8.1f}ms "
-              f"solve={r.solve_time_ms:7.2f}ms "
+              f"update/chunk={r.update_time_ms:7.2f}ms "
+              f"solve/chunk={r.solve_time_ms:7.2f}ms "
               f"iter={iter_str} "
-              f"optimal={r.n_optimal:>{bw}d}/{r.total:<{bw}d} "
-              f"terminated={r.n_terminated:>{bw}d}/{r.total:<{bw}d} "
-              f"x_not_in_poly={v['n_x_not_in_polytope']:>{bw}d}/{B:<{bw}d} "
-              f"q_in/out={v['n_q_inside_truth']:>{bw}d}/{B - v['n_q_inside_truth']:<{bw}d} "
-              f"max_viol={v['max_constraint_violation']:.2e}",
+              f"kkt_ok={r.n_optimal:>{bw}d}/{r.total:<{bw}d} "
+              f"terminated={term_str}/{r.total:<{bw}d} "
+              f"x_not_in_poly={n_bad:>{bw}d}/{used:<{bw}d} "
+              f"q_in/out={n_q_inside:>{bw}d}/{used - n_q_inside:<{bw}d}",
               flush=True)
         return rec
     except Exception as e:
@@ -334,26 +412,47 @@ def _aggregate(per_solver_raw, solvers, batch_sizes):
     for name in solvers:
         agg = dict(solve_median=[], solve_stderr=[],
                    throughput=[], throughput_stderr=[],
+                   update_mean=[], chunk_total_mean=[], throughput_total=[],
                    n_optimal=[], n_terminated=[], total=[], x_not_in_poly_frac=[],
-                   n_iter_max=[])
+                   n_iter_max=[], n_iter_per_qp=[], chunk_stats=[])
         for B in batch_sizes:
             rec = per_solver_raw[name].get(str(B))
             if rec is None or not rec.get("ok", False):
                 for k in ("solve_median", "solve_stderr",
-                          "throughput", "throughput_stderr"):
+                          "throughput", "throughput_stderr",
+                          "update_mean", "chunk_total_mean", "throughput_total"):
                     agg[k].append(float("nan"))
                 agg["n_optimal"].append(0)
                 agg["n_terminated"].append(0)
                 agg["total"].append(B)
                 agg["x_not_in_poly_frac"].append(0.0)
                 agg["n_iter_max"].append(-1)
+                agg["n_iter_per_qp"].append(None)
+                agg["chunk_stats"].append(None)
                 continue
+            # ``solve_times_all`` holds the per-chunk solve samples (each a
+            # size-B solve over a distinct slice of the pool), so the mean over
+            # chunks is the average solve time at this batch size and B / mean
+            # is the average solve-only throughput. The "solve_median" /
+            # "throughput" keys are kept for the plotters but carry the MEAN.
+            # The solver-agnostic solve kernel comparison uses these solve-only
+            # figures; update_data cost (wrapper host->device conversion, plus
+            # a full re-setup for solvers without a fast path) is reported
+            # alongside as update_mean / chunk_total_mean, with throughput_total
+            # = B / (solve + update) for a streaming-cost view. update and solve
+            # are kept separate rather than merged.
             times = np.array(rec["solve_times_all"])
-            throughputs = B / (times / 1000.0)
-            agg["solve_median"].append(float(np.median(times)))
+            solve_mean = float(np.mean(times))
+            update_mean = float(rec.get("update_time_ms", 0.0))
+            chunk_total = float(rec.get("chunk_total_ms", solve_mean + update_mean))
+            agg["solve_median"].append(solve_mean)
             agg["solve_stderr"].append(float(np.std(times) / np.sqrt(len(times))))
-            agg["throughput"].append(float(np.median(throughputs)))
+            agg["throughput"].append(B / (solve_mean / 1000.0) if solve_mean > 0 else float("nan"))
+            throughputs = B / (times / 1000.0)
             agg["throughput_stderr"].append(float(np.std(throughputs) / np.sqrt(len(throughputs))))
+            agg["update_mean"].append(update_mean)
+            agg["chunk_total_mean"].append(chunk_total)
+            agg["throughput_total"].append(B / (chunk_total / 1000.0) if chunk_total > 0 else float("nan"))
             agg["n_optimal"].append(rec["n_optimal"])
             agg["n_terminated"].append(rec["n_terminated"])
             agg["total"].append(rec["total"])
@@ -361,14 +460,24 @@ def _aggregate(per_solver_raw, solvers, batch_sizes):
             ntot = rec.get("B", B)
             agg["x_not_in_poly_frac"].append(n_bad / ntot if ntot > 0 else 0.0)
             agg["n_iter_max"].append(int(rec.get("n_iter_max", -1)))
+            agg["n_iter_per_qp"].append(rec.get("n_iter_per_qp"))
+            agg["chunk_stats"].append(rec.get("chunk_stats"))
         results[name] = agg
     return results
 
 
-def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
-                  n_repeats=10, solvers=None, piqp_workers=None, save_path=None):
+def run_benchmark(data_file, batch_sizes=None, tol=1e-6, tol_rel=None,
+                  max_iter=100, n_repeats=10, solvers=None, piqp_workers=None,
+                  save_path=None):
     if solvers is None:
         solvers = list(SOLVER_NAMES)
+
+    # Relative stopping tolerance for the solvers that expose one (cuPIQP,
+    # cuClarabel, qoco, PIQP). Default: match the absolute tolerance, so that a
+    # single --tol sets both and every solver is asked for the same accuracy
+    # (a fair speed comparison). Pass --tol-rel to decouple them.
+    if tol_rel is None:
+        tol_rel = tol
 
     ds = load_dataset(Path(data_file))
     meta = ds["meta"]
@@ -379,8 +488,14 @@ def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
         batch_sizes = [16, 32, 64, 128, 256, 512]
     B_max = max(batch_sizes)
 
-    params = dict(n=n, n_inequalities=n_inequalities, B_max=B_max,
-                  seed=meta.get("seed", -1), tol=tol, max_iter=max_iter,
+    # The whole dataset is the problem pool. At each batch size B we solve the
+    # pool as pool // B chunks of exactly B, so every batch size covers the same
+    # workload and quality is measured over all pool problems.
+    pool = B_max_data
+
+    params = dict(n=n, n_inequalities=n_inequalities, B_max=B_max, pool=pool,
+                  seed=meta.get("seed", -1), tol=tol, tol_rel=tol_rel,
+                  max_iter=max_iter, kkt_tol=tol,
                   condition_number=meta.get("condition_number", 1.0),
                   redundancy_frac=meta.get("redundancy_frac", 0.0),
                   n_dup_effective=meta.get("n_dup_effective", 0),
@@ -392,8 +507,10 @@ def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
                   piqp_workers=piqp_workers)
 
     print(_blue(f"Polytope projection from dataset: n={n}, "
-                f"n_inequalities={n_inequalities}, dataset B_max={B_max_data}, "
+                f"n_inequalities={n_inequalities}, pool={pool} problems, "
                 f"sweep B_max={B_max}, seed={meta.get('seed', -1)}"))
+    print(_blue("  each batch size B solves the whole pool as pool//B chunks of B; "
+                "timing is averaged over chunks, quality summed over the pool"))
     print(_blue("  min 0.5 ||x_i - q_i||^2  s.t.  G_i x_i <= b_i  "
                 "(one shared-pattern polytope per batch, no box)"))
     print(_blue(f"  G value nnz fraction        = {meta.get('actual_value_density', float('nan')):.4g}"))
@@ -403,17 +520,26 @@ def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
                 f"redundancy_frac={meta.get('redundancy_frac', 0.0):g} "
                 f"(=> {int(meta.get('n_dup_effective', 0))}/{n_inequalities} near-parallel rows)"))
     print(_blue(f"  dataset file = {data_file}"))
-    print(_blue(f"  tol={tol}, max_iter={max_iter}, n_repeats={n_repeats}\n"))
+    print(_blue(f"  tol_abs={tol}, tol_rel={tol_rel}, kkt_tol={tol}, "
+                f"max_iter={max_iter}, n_repeats={n_repeats}\n"))
 
     per_solver_raw = {name: {} for name in solvers}
     for B in batch_sizes:
+        if B > pool:
+            print(f"\n[skip] B={B} exceeds pool size {pool}; regenerate the "
+                  f"dataset with a larger --B-max.", flush=True)
+            continue
+        n_chunks = pool // B
+        dropped = pool - n_chunks * B
         print(f"\n{'#'*60}")
-        print(f"#  Problem size B = {B}")
+        print(f"#  Batch size B = {B}  ->  {n_chunks} chunk(s), "
+              f"{n_chunks * B}/{pool} pool problems"
+              + (f" ({dropped} dropped: B does not divide pool)" if dropped else ""))
         print(f"{'#'*60}")
         with nvtx.annotate(f"sweep::B={B}", color="gray"):
             for name in solvers:
                 per_solver_raw[name][str(B)] = _run_one(
-                    name, B, ds, tol, max_iter, n_repeats,
+                    name, B, ds, pool, tol, tol_rel, max_iter, n_repeats,
                     piqp_workers=piqp_workers)
         # Persist after each batch size so a later hard crash (e.g. a solver
         # segfault) still leaves a valid JSON with the batch sizes completed so far.
@@ -459,7 +585,14 @@ if __name__ == "__main__":
                    help="Sparse dataset .npz produced by generate_projection_dataset.py.")
     p.add_argument("--save", type=Path, default=default_json,
                    help=f"Save results to this JSON file (default: {default_json}).")
-    p.add_argument("--tol", type=float, default=1e-6)
+    p.add_argument("--tol", type=float, default=1e-6,
+                   help="Absolute stopping tolerance (eps_abs) and the KKT "
+                        "acceptance threshold.")
+    p.add_argument("--tol-rel", dest="tol_rel", type=float, default=None,
+                   help="Relative stopping tolerance for solvers that expose "
+                        "one (cuPIQP, cuClarabel, qoco, PIQP). Default: same as "
+                        "--tol. Solvers with a single tolerance (qpax, qpth) "
+                        "ignore it.")
     p.add_argument("--batch-sizes", dest="batch_sizes", type=int, nargs="+", default=None)
     p.add_argument("--max-iter", dest="max_iter", type=int, default=100)
     p.add_argument("--n-repeats", dest="n_repeats", type=int, default=10)
@@ -472,8 +605,8 @@ if __name__ == "__main__":
 
     results, batch_sizes, params = run_benchmark(
         data_file=args.data_file, batch_sizes=args.batch_sizes, tol=args.tol,
-        max_iter=args.max_iter, n_repeats=args.n_repeats, solvers=args.solvers,
-        piqp_workers=args.piqp_workers, save_path=args.save,
+        tol_rel=args.tol_rel, max_iter=args.max_iter, n_repeats=args.n_repeats,
+        solvers=args.solvers, piqp_workers=args.piqp_workers, save_path=args.save,
     )
     save_json(results, batch_sizes, params, args.save)
     print(f"To plot: python plot_results.py {args.save}")

@@ -54,8 +54,13 @@ class HpipmOcpBatchedSolver(BatchedQPSolver):
     """
 
     def __init__(self, spec: OcpBatchSpec, tol_abs: float = 1e-6,
-                 max_iter: int = 300, dtype: str = "float64"):
-        super().__init__(tol_abs=tol_abs, max_iter=max_iter, dtype=dtype)
+                 tol_rel: float = 1e-12, max_iter: int = 300,
+                 dtype: str = "float64"):
+        # HPIPM uses absolute tolerances only (tol_stat/eq/ineq/comp); tol_rel is
+        # accepted for interface uniformity with the other batched solvers but is
+        # not used by the HPIPM solver arguments.
+        super().__init__(tol_abs=tol_abs, tol_rel=tol_rel,
+                         max_iter=max_iter, dtype=dtype)
         self._spec = spec
 
     @property

@@ -91,7 +91,9 @@ each batch-size run slices a prefix of the same problem family.
 - `piqp_batched_solver.py` -- `PiqpMultistageBatchedSolver` (PIQP CPU, `sparse_multistage` KKT, serial).
 - `validation.py` -- `primal_diff_vs_ref` (abs/rel agreement vs HPIPM).
 - `benchmark_chain_mass_batched.py` -- driver; loads a dataset, writes JSON.
-- `plot_results.py` -- solve-time and throughput PDFs.
+- `plot_results.py` -- writes `{prefix}_performance.pdf` (solve time,
+  throughput, and speedup over cuPIQP-OCP in three panels) and
+  `{prefix}_iterations.pdf` (max IPM iterations).
 - `run_benchmarks.sh` -- generates a dataset per config, benchmarks, and plots.
 
 ## Running

@@ -38,7 +38,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import nvtx
 
-from batched_solver_interface import CupiqpSparseBatchedSolver
+from batched_solver_interface import (
+    CupiqpSparseBatchedSolver, CuClarabelBatchedSolver, QocoGpuBatchedSolver)
 from chain_mass_batched_problem import (
     OcpBatchSpec, load_chain_mass_dataset, build_batched_chain_mass_data)
 from ocp_batched_solver import CupiqpOcpBatchedSolver
@@ -53,18 +54,31 @@ _OCP_SOLVERS = {
     "hpipm": HpipmOcpBatchedSolver,
 }
 # Solvers that consume the flat sparse QP data directly (no OCP spec).
+# cuClarabel and qoco-gpu are not batched: each solves the whole batch as one
+# stacked block-diagonal sparse QP (same stacked formulation as the projection
+# benchmark).
 _FLAT_SOLVERS = {
     "cupiqp-sparse": CupiqpSparseBatchedSolver,
-    "piqp-multistage": PiqpMultistageBatchedSolver,
+    "cuclarabel": CuClarabelBatchedSolver,
+    "qoco-gpu": QocoGpuBatchedSolver,
 }
-SOLVER_NAMES = ["cupiqp-sparse", "cupiqp-ocp", "piqp-multistage", "hpipm"]
+# Default solver set. qoco-gpu is intentionally NOT here: it is built against
+# cuDSS 0.7.x, but this env pins cuDSS 0.8 (required by cuPIQP via nvmath), and
+# loading qoco on 0.8 aborts the whole process with an uncatchable cuDSS error.
+# qoco-gpu therefore runs in a SEPARATE conda env ("qoco", cuDSS 0.7); invoke it
+# there with --solvers qoco-gpu. It stays registered in _FLAT_SOLVERS above so
+# that explicit invocation still works (see run_benchmarks.sh's qoco-gpu pass).
+SOLVER_NAMES = ["cupiqp-sparse", "cupiqp-ocp", "cuclarabel", "hpipm"]
 
 
-def _make_solver(name: str, spec: OcpBatchSpec, tol: float, max_iter: int):
+def _make_solver(name: str, spec: OcpBatchSpec, tol: float, tol_rel: float,
+                 max_iter: int):
     if name in _OCP_SOLVERS:
-        return _OCP_SOLVERS[name](spec, tol_abs=tol, max_iter=max_iter)
+        return _OCP_SOLVERS[name](spec, tol_abs=tol, tol_rel=tol_rel,
+                                  max_iter=max_iter)
     if name in _FLAT_SOLVERS:
-        return _FLAT_SOLVERS[name](tol_abs=tol, max_iter=max_iter)
+        return _FLAT_SOLVERS[name](tol_abs=tol, tol_rel=tol_rel,
+                                   max_iter=max_iter)
     raise KeyError(f"Unknown solver {name!r}; valid: {SOLVER_NAMES}")
 
 
@@ -114,7 +128,7 @@ def _cleanup_after_solver():
         pass
 
 
-def _run_one(name, data_B, spec_B, B, tol, max_iter, n_repeats):
+def _run_one(name, data_B, spec_B, B, tol, tol_rel, max_iter, n_repeats):
     """Run one solver on one batch size; return a raw record dict.
 
     GPU cleanup runs in a finally block so a failure (including OOM) still frees
@@ -124,7 +138,7 @@ def _run_one(name, data_B, spec_B, B, tol, max_iter, n_repeats):
     solver = None
     rec = None
     try:
-        solver = _make_solver(name, spec_B, tol, max_iter)
+        solver = _make_solver(name, spec_B, tol, tol_rel, max_iter)
         with nvtx.annotate(f"{name}::B={B}::full", color="gray"):
             r = solver.benchmark(data_B, n_repeats, kkt_tol=None)
         rec = {
@@ -147,6 +161,15 @@ def _run_one(name, data_B, spec_B, B, tol, max_iter, n_repeats):
         traceback.print_exc()
         rec = {"ok": False, "error": f"{type(e).__name__}: {e}"}
     finally:
+        # Some solvers (e.g. cuClarabel) hold GPU memory in a foreign runtime
+        # that the CuPy/Torch pool cleanup cannot reach; give them a chance to
+        # release it explicitly before we drop the reference, so a batch-size
+        # sweep does not accumulate device memory and starve later, larger runs.
+        if solver is not None and hasattr(solver, "teardown"):
+            try:
+                solver.teardown()
+            except Exception:
+                pass
         solver = None
         mem_after = _gpu_memory_info()
         _cleanup_after_solver()
@@ -164,71 +187,14 @@ def _free_mb(mem):
     return mem["cuda_free_bytes"] / (1024.0 ** 2)
 
 
-def run_benchmark(data_file, batch_sizes, tol, max_iter, n_repeats, solvers,
-                  reverse_order=False):
-    if solvers is None:
-        solvers = list(SOLVER_NAMES)
-    B_max = max(batch_sizes)
+def _aggregate_results(per_solver_raw, solvers, batch_sizes):
+    """Aggregate the raw per-run records into the JSON ``results`` schema.
 
-    ds = load_chain_mass_dataset(Path(data_file))
-    meta = ds["meta"]
-    M, N = int(meta["M"]), int(meta["N"])
-    nx, nu = int(meta["nx"]), int(meta["nu"])
-    seed = int(meta.get("seed", -1))
-    weight_perturb = float(meta.get("weight_perturb", 0.0))
-    x0_bound_lo = float(meta.get("x0_bound_lo", 0.5))
-    x0_bound_hi = float(meta.get("x0_bound_hi", 1.5))
-
-    print(f"Chain-of-mass batched OCP-QP: M={M} (nx={nx}, nu={nu}), N={N}, "
-          f"dataset B_max={int(meta.get('B_max', -1))}, sweep B_max={B_max}, seed={seed}")
-    print(f"  per-stage state dim nx={nx}, input dim nu={nu}, "
-          f"flat dim D={N * (nx + nu) + nx}")
-    print(f"  tol={tol}, max_iter={max_iter}, n_repeats={n_repeats}")
-    print(f"  weight_perturb={weight_perturb} (relative), "
-          f"x0 bound range=[{x0_bound_lo}, {x0_bound_hi}]")
-    print(f"  dataset file = {data_file}")
-    print(f"  solvers: {solvers}\n")
-
-    # Run HPIPM first when present, so it is the reference for the others. The
-    # remaining solvers keep their given order, or reversed for an
-    # order-sensitivity diagnostic (a fair benchmark should not depend on it).
-    others = [s for s in solvers if s != "hpipm"]
-    if reverse_order:
-        others = list(reversed(others))
-    ordered = [s for s in solvers if s == "hpipm"] + others
-    print(f"  solver run order: {ordered}"
-          f"{' (reversed)' if reverse_order else ''}\n")
-
-    per_solver_raw = {name: {} for name in solvers}
-    for B in batch_sizes:
-        print(f"{'#' * 60}\n#  Batch size B = {B}\n{'#' * 60}")
-        data_B, spec_B = build_batched_chain_mass_data(ds, B)
-        ref_x = None
-        for name in ordered:
-            with nvtx.annotate(f"sweep::B={B}", color="gray"):
-                rec = _run_one(name, data_B, spec_B, B, tol, max_iter, n_repeats)
-            per_solver_raw[name][str(B)] = rec
-            fb, fac = _free_mb(rec.get("mem_before")), _free_mb(rec.get("mem_after_cleanup"))
-            if np.isfinite(fb) and np.isfinite(fac):
-                print(f"      gpu free: {fb:8.0f}MiB -> {fac:8.0f}MiB after cleanup",
-                      flush=True)
-            if name == "hpipm" and rec.get("ok"):
-                ref_x = rec["x"]
-            # Compute primal agreement vs the HPIPM reference (if available).
-            if rec.get("ok") and ref_x is not None and name != "hpipm":
-                abs_d, rel_d = primal_diff_vs_ref(rec["x"], ref_x)
-                rec["max_primal_abs_diff_vs_hpipm"] = abs_d
-                rec["max_primal_rel_diff_vs_hpipm"] = rel_d
-                print(f"      vs hpipm: abs={abs_d:.2e}, rel={rel_d:.2e}",
-                      flush=True)
-        # Free the in-memory solution arrays for this batch size (the JSON keeps
-        # only scalar metrics, computed above).
-        ref_x = None
-        for name in ordered:
-            per_solver_raw[name].get(str(B), {}).pop("x", None)
-        gc.collect()
-
-    # Aggregate into the JSON schema (drop the in-memory solution arrays).
+    Reads only the scalar metrics from each run record (never the in-memory
+    solution arrays), so it is safe to call repeatedly while the sweep is still
+    in progress: solvers / batch sizes that have not run yet are recorded as NaN
+    (or a sentinel iteration count of -1) and filled in as they complete.
+    """
     results = {}
     for name in solvers:
         agg = dict(solve_median=[], solve_stderr=[], setup_ms=[],
@@ -279,21 +245,140 @@ def run_benchmark(data_file, batch_sizes, tol, max_iter, n_repeats, solvers,
             agg["max_primal_rel_diff_vs_hpipm"].append(
                 float(rec.get("max_primal_rel_diff_vs_hpipm", float("nan"))))
         results[name] = agg
+    return results
 
+
+def run_benchmark(data_file, batch_sizes, tol, max_iter, n_repeats, solvers,
+                  tol_rel=None, reverse_order=False, save_path=None, merge=False):
+    if solvers is None:
+        solvers = list(SOLVER_NAMES)
+    # Relative tolerance defaults to the absolute tolerance, so a single --tol
+    # asks every solver for the same accuracy (fair speed comparison).
+    if tol_rel is None:
+        tol_rel = tol
+    B_max = max(batch_sizes)
+
+    ds = load_chain_mass_dataset(Path(data_file))
+    meta = ds["meta"]
+    M, N = int(meta["M"]), int(meta["N"])
+    nx, nu = int(meta["nx"]), int(meta["nu"])
+    seed = int(meta.get("seed", -1))
+    weight_perturb = float(meta.get("weight_perturb", 0.0))
+    x0_bound_lo = float(meta.get("x0_bound_lo", 0.5))
+    x0_bound_hi = float(meta.get("x0_bound_hi", 1.5))
+
+    # Built once, up front, so results can be written to disk incrementally
+    # (after each solver) rather than only once the whole config is done.
     params = dict(M=int(M), N=int(N), nx=int(nx), nu=int(nu),
                   dim=int(N * (nx + nu) + nx), B_max=int(B_max), seed=int(seed),
-                  tol=float(tol), max_iter=int(max_iter), n_repeats=int(n_repeats),
+                  tol=float(tol), tol_rel=float(tol_rel),
+                  max_iter=int(max_iter), n_repeats=int(n_repeats),
                   weight_perturb=float(weight_perturb),
                   x0_bound_lo=float(x0_bound_lo), x0_bound_hi=float(x0_bound_hi),
                   reverse_solver_order=bool(reverse_order))
+
+    print(f"Chain-of-mass batched OCP-QP: M={M} (nx={nx}, nu={nu}), N={N}, "
+          f"dataset B_max={int(meta.get('B_max', -1))}, sweep B_max={B_max}, seed={seed}")
+    print(f"  per-stage state dim nx={nx}, input dim nu={nu}, "
+          f"flat dim D={N * (nx + nu) + nx}")
+    print(f"  tol_abs={tol}, tol_rel={tol_rel}, max_iter={max_iter}, n_repeats={n_repeats}")
+    print(f"  weight_perturb={weight_perturb} (relative), "
+          f"x0 bound range=[{x0_bound_lo}, {x0_bound_hi}]")
+    print(f"  dataset file = {data_file}")
+    print(f"  solvers: {solvers}\n")
+
+    # Run HPIPM first when present, so it is the reference for the others. The
+    # remaining solvers keep their given order, or reversed for an
+    # order-sensitivity diagnostic (a fair benchmark should not depend on it).
+    others = [s for s in solvers if s not in ("hpipm", "cuclarabel")]
+    if reverse_order:
+        others = list(reversed(others))
+    # cuClarabel goes through Julia (CUDA.jl / CUDSS.jl), which dlopens its own
+    # JLL-bundled cuDSS (0.7) into the process. That load is process-global and
+    # irreversible, and nvmath (used by the cupiqp-* solvers) then enforces cuDSS
+    # 0.8 and aborts. So cuClarabel must run LAST, after every nvmath-based
+    # solver has finished; this is independent of the reverse-order diagnostic.
+    ordered = ([s for s in solvers if s == "hpipm"] + others
+               + [s for s in solvers if s == "cuclarabel"])
+    print(f"  solver run order: {ordered}"
+          f"{' (reversed)' if reverse_order else ''}\n")
+
+    per_solver_raw = {name: {} for name in solvers}
+    for B in batch_sizes:
+        print(f"{'#' * 60}\n#  Batch size B = {B}\n{'#' * 60}")
+        data_B, spec_B = build_batched_chain_mass_data(ds, B)
+        ref_x = None
+        for name in ordered:
+            with nvtx.annotate(f"sweep::B={B}", color="gray"):
+                rec = _run_one(name, data_B, spec_B, B, tol, tol_rel, max_iter, n_repeats)
+            per_solver_raw[name][str(B)] = rec
+            fb, fac = _free_mb(rec.get("mem_before")), _free_mb(rec.get("mem_after_cleanup"))
+            if np.isfinite(fb) and np.isfinite(fac):
+                print(f"      gpu free: {fb:8.0f}MiB -> {fac:8.0f}MiB after cleanup",
+                      flush=True)
+            if name == "hpipm" and rec.get("ok"):
+                ref_x = rec["x"]
+            # Compute primal agreement vs the HPIPM reference (if available).
+            if rec.get("ok") and ref_x is not None and name != "hpipm":
+                abs_d, rel_d = primal_diff_vs_ref(rec["x"], ref_x)
+                rec["max_primal_abs_diff_vs_hpipm"] = abs_d
+                rec["max_primal_rel_diff_vs_hpipm"] = rel_d
+                print(f"      vs hpipm: abs={abs_d:.2e}, rel={rel_d:.2e}",
+                      flush=True)
+            # Persist to disk right after each solver, so an interrupted or
+            # crashed sweep (e.g. a native OOM abort) keeps every result gathered
+            # so far. Solvers / batch sizes not yet run show up as NaN.
+            if save_path is not None:
+                save_json(_aggregate_results(per_solver_raw, solvers, batch_sizes),
+                          batch_sizes, params, save_path, verbose=False, merge=merge)
+        # Free the in-memory solution arrays for this batch size (the JSON keeps
+        # only scalar metrics, computed above).
+        ref_x = None
+        for name in ordered:
+            per_solver_raw[name].get(str(B), {}).pop("x", None)
+        gc.collect()
+
+    results = _aggregate_results(per_solver_raw, solvers, batch_sizes)
     return results, batch_sizes, params
 
 
-def save_json(results, batch_sizes, params, path: Path):
-    payload = {"params": params, "batch_sizes": list(batch_sizes), "results": results}
+def save_json(results, batch_sizes, params, path: Path, verbose: bool = True,
+              merge: bool = False):
+    """Write the results JSON.
+
+    When ``merge`` is True and ``path`` already exists, the new ``results`` are
+    folded into the existing file: only the solvers in this run are updated /
+    added, every other solver is left untouched, and ``batch_sizes`` / ``params``
+    are kept from the existing file. This lets a solver that must run in a
+    separate process/env -- e.g. qoco-gpu in the cuDSS-0.7 "qoco" env -- write
+    directly into the main JSON with no temporary side file. Otherwise the file
+    is overwritten.
+    """
+    if merge and path.exists():
+        try:
+            existing = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+        old_B = existing.get("batch_sizes", list(batch_sizes))
+        if list(old_B) != list(batch_sizes):
+            print(f"  merge WARNING: batch sizes differ (existing={old_B}, "
+                  f"run={list(batch_sizes)}); keeping existing, merging by index")
+        merged = dict(existing.get("results", {}))
+        merged.update(results)              # this run's solvers extend/replace
+        payload = {"params": existing.get("params", params),
+                   "batch_sizes": list(old_B), "results": merged}
+    else:
+        payload = {"params": params, "batch_sizes": list(batch_sizes),
+                   "results": results}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2))
-    print(f"\nResults saved to {path}")
+    # Write atomically (temp file + replace) so an interrupt mid-write cannot
+    # leave a truncated JSON on disk -- important now that we save after every
+    # solver rather than once at the end.
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2))
+    tmp.replace(path)
+    if verbose:
+        print(f"\nResults saved to {path}")
 
 
 if __name__ == "__main__":
@@ -313,19 +398,31 @@ if __name__ == "__main__":
                    default=[64, 128, 256, 512, 1024, 2048])
     p.add_argument("--solvers", nargs="+", default=None,
                    help=f"Subset of solvers to run (default: {SOLVER_NAMES}).")
-    p.add_argument("--tol", type=float, default=1e-6)
+    p.add_argument("--tol", type=float, default=1e-6,
+                   help="Absolute stopping tolerance (eps_abs).")
+    p.add_argument("--tol-rel", dest="tol_rel", type=float, default=None,
+                   help="Relative stopping tolerance for solvers that expose "
+                        "one (cuPIQP, PIQP). Default: same as --tol.")
     p.add_argument("--max-iter", dest="max_iter", type=int, default=300)
     p.add_argument("--n-repeats", dest="n_repeats", type=int, default=10)
     p.add_argument("--reverse-solver-order", dest="reverse_order",
                    action="store_true",
                    help="Reverse the (non-HPIPM) solver run order. Diagnostic: "
                         "results should not depend on which GPU solver runs first.")
+    p.add_argument("--merge", action="store_true",
+                   help="Fold this run's solvers into an existing --save JSON "
+                        "instead of overwriting it (leaves other solvers intact). "
+                        "Used to add qoco-gpu -- run in the separate cuDSS-0.7 "
+                        "'qoco' env -- directly into the main results JSON.")
     args = p.parse_args()
 
     results, batch_sizes, params = run_benchmark(
         data_file=args.data_file, batch_sizes=args.batch_sizes,
-        tol=args.tol, max_iter=args.max_iter, n_repeats=args.n_repeats,
-        solvers=args.solvers, reverse_order=args.reverse_order,
+        tol=args.tol, tol_rel=args.tol_rel, max_iter=args.max_iter,
+        n_repeats=args.n_repeats, solvers=args.solvers,
+        reverse_order=args.reverse_order, save_path=args.save, merge=args.merge,
     )
-    save_json(results, batch_sizes, params, args.save)
+    # run_benchmark already saved after every solver; this final write just
+    # confirms the complete result on stdout.
+    save_json(results, batch_sizes, params, args.save, merge=args.merge)
     print(f"To plot: python plot_results.py {args.save}")

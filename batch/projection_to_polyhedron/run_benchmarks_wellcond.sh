@@ -11,7 +11,10 @@
 # and dense solvers get a dense view. There are no box bounds.
 #
 # Per config: writes results/well_cond/<tag>.json, then plot_results.py writes
-# results/well_cond/<tag>_solve_time.pdf and <tag>_throughput.pdf alongside.
+# results/well_cond/<tag>_solve_time.pdf and <tag>_throughput.pdf, and
+# plot_results_lineplot.py writes the line-plot variants
+# (<tag>_solve_time_lineplot.pdf, <tag>_max_iter.pdf, <tag>_throughput.pdf,
+# <tag>_solve_time_throughput.pdf) alongside.
 #
 # Usage:
 #     ./run_benchmarks_wellcond.sh             # all configs, with plots
@@ -39,7 +42,6 @@ CONFIGS=(
 SEED="${SEED:-10}"
 TOL="${TOL:-1e-6}"
 MAX_ITER="${MAX_ITER:-50}"
-CPU_SOLVER_CORES="${CPU_SOLVER_CORES:-8}"
 
 # Well-conditioned baseline: no conditioning scale, no redundant rows.
 CONDITION_NUMBER="${CONDITION_NUMBER:-1}"
@@ -115,7 +117,6 @@ for cfg in "${CONFIGS[@]}"; do
             --data-file "$dataset" \
             --tol "$TOL" \
             --max-iter "$MAX_ITER" \
-            --piqp-workers "$CPU_SOLVER_CORES" \
             --batch-sizes $batch_part \
             --save "$out_json" \
             "${forwarded[@]}" \
@@ -123,6 +124,7 @@ for cfg in "${CONFIGS[@]}"; do
 
         if [[ "$PLOT" -eq 1 && -f "$out_json" ]]; then
             "$PYTHON" plot_results.py "$out_json" --no-show
+            "$PYTHON" plot_results_lineplot.py "$out_json" --no-show
         fi
     } 2>&1 | tee "$out_log"
 done

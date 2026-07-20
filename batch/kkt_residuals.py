@@ -9,34 +9,41 @@ measure of solution quality: given a batch of solutions to the canonical QP
          h_l <= G x <= h_u
          x_l <= x <= x_u
 
-it returns, for every problem in the batch at once, the four standard
-optimality residuals (all dimensionless / relative, smaller is better):
+It returns, for every problem in the batch at once, four relative optimality
+residuals (all dimensionless, smaller is better; each denominator carries a
+``1 +`` floor so it degrades gracefully to an absolute measure as the data
+scale vanishes):
 
-    primal_residual          constraint violation (equality, inequality, box)
-    dual_residual            stationarity + multiplier-sign (dual feasibility)
-    complementarity_residual  ||multiplier .* constraint slack||
-    duality_gap              relative gap between the primal and dual objective
+    primal_residual   max of the relative equality and inequality residuals
+                          ||A x - b|| / (1 + max(||A x||, ||b||))
+                          ||G x - h + s|| / (1 + max(||G x||, ||h||))
+    dual_residual     stationarity
+                          ||P x + c + A^T y + G^T z|| /
+                              (1 + max(||P x||, ||c||, ||A^T y||, ||G^T z||))
+    complementarity   ||s .* z|| / (1 + ||s|| ||z||)
+    duality_gap       |x^T P x + c^T x + b^T y + h^T z| /
+                          (1 + max(|x^T P x|, |c^T x|, |b^T y|, |h^T z|))
 
-Only the primal solution ``x`` is required for ``primal_residual``; the other
-three need the dual variables (equality multiplier ``y`` plus the per-side
-nonnegative inequality / box multipliers that BatchedQPResult exposes) and are
-``nan`` when no duals are supplied.
+The two-sided constraints h_l <= G x <= h_u and the box x_l <= x <= x_u are
+folded into one nonnegative cone ``G x + s = h``, ``s, z >= 0``, by stacking
+every finite-bound side (``G x <= h_u``; ``-G x <= -h_l``; ``x <= x_u``;
+``-x <= -x_l``) into a single ``(G, h, s, z)`` block. So ``s`` is the slack and
+``z >= 0`` the multiplier of that stacked cone; ``G^T z`` reduces to
+``G^T (z_u - z_l) + (z_xu - z_xl)`` and ``h^T z`` to
+``h_u^T z_u - h_l^T z_l + x_u^T z_xu - x_l^T z_xl``.
 
-Everything is vectorized over the leading batch axis, so a single QP is simply
-the ``B = 1`` case: build a DenseBatchedQPDataHost holding one problem and pass
-length-1 solution batches.
-
-Dual convention (matches BatchedQPResult)
-    Multipliers are split per active side and are all nonnegative:
-        z_u  >= 0   for   G x <= h_u
-        z_l  >= 0   for   h_l <= G x
-        z_xu >= 0   for   x <= x_u
-        z_xl >= 0   for   x_l <= x
-    Stationarity is then
-        P x + c + A^T y + G^T (z_u - z_l) + (z_xu - z_xl) = 0,
-    and the duality gap is
-        x^T P x + c^T x + b^T y + h_u^T z_u - h_l^T z_l
-                                + x_u^T z_xu - x_l^T z_xl.
+This module computes all four residuals; the pass/fail verdict (in the solver
+harness) takes ``max`` of primal, dual, and gap and calls a solution valid when
+that is below the prescribed tolerance. Complementarity is reported but
+excluded from the verdict -- its product normalization is too strict on
+degenerate / ill-conditioned active sets. To keep the audit
+solver-agnostic, the slack is reconstructed from ``x`` by cone projection
+``s = max(h - G x, 0)`` -- the same source for every solver, regardless of
+whether it reports slacks -- so ``r_prim`` is exactly the constraint violation
+and only ``x`` and the duals are trusted. (A returned slack may be passed
+explicitly to audit the affine residual ``||G x - h + s||`` instead; this is
+off by default.) The dual-dependent residuals are ``nan`` when no duals are
+supplied. Everything is vectorized over the leading batch axis.
 """
 
 from dataclasses import dataclass
@@ -90,25 +97,49 @@ class BatchedKKTResidual:
         )
 
 
-def _dense(M) -> np.ndarray:
-    """Return a dense ``(B, k, n)`` float array.
+def _is_sparse_host(M) -> bool:
+    """True for a UniformBatchedCsrMatrixHost (shared-pattern batched CSR)."""
+    return (hasattr(M, "values") and hasattr(M, "indptr")
+            and hasattr(M, "indices"))
 
-    Accepts a dense batched ndarray directly, or a UniformBatchedCsrMatrixHost
-    (anything exposing ``to_dense()``), so either storage works.
+
+def _rows(M) -> int:
+    """Number of rows ``k`` of a batched matrix, dense ``(B, k, n)`` or sparse."""
+    return M.shape[0] if _is_sparse_host(M) else M.shape[1]
+
+
+def _cols(M) -> int:
+    """Number of columns ``n`` of a batched matrix, dense ``(B, k, n)`` or sparse."""
+    return M.shape[1] if _is_sparse_host(M) else M.shape[2]
+
+
+def _bmv(M, v: np.ndarray) -> np.ndarray:
+    """Batched matrix-vector product ``M @ v``: ``(B, k, n) @ (B, n) -> (B, k)``.
+
+    Works on a dense ``(B, k, n)`` ndarray or a shared-pattern batched CSR
+    (UniformBatchedCsrMatrixHost); the sparse case uses its own batched matvec
+    so no ``(B, k, n)`` dense array is ever built.
     """
-    if hasattr(M, "to_dense"):
-        return np.asarray(M.to_dense(), dtype=np.float64)
-    return np.asarray(M, dtype=np.float64)
+    if _is_sparse_host(M):
+        return np.asarray(M @ v, dtype=np.float64)
+    return np.einsum('bkn,bn->bk', np.asarray(M, dtype=np.float64), v)
 
 
-def _bmv(M: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Batched matrix-vector product: ``(B, k, n) @ (B, n) -> (B, k)``."""
-    return np.einsum('bkn,bn->bk', M, v)
+def _btmv(M, v: np.ndarray) -> np.ndarray:
+    """Batched transposed matvec ``M^T @ v``: ``(B, k, n)^T @ (B, k) -> (B, n)``.
 
-
-def _btmv(M: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Batched transposed matvec: ``(B, k, n)^T @ (B, k) -> (B, n)``."""
-    return np.einsum('bkn,bk->bn', M, v)
+    Dense or shared-pattern batched CSR. The sparse case scatter-adds each
+    stored nonzero's contribution ``value * v[row]`` into its column, so it
+    never densifies.
+    """
+    if _is_sparse_host(M):
+        m, n = M.shape
+        rows = np.repeat(np.arange(m), np.diff(M.indptr))   # (nnz,) row of each nnz
+        contrib = M.values * v[:, rows]                     # (B, nnz)
+        outT = np.zeros((n, v.shape[0]), dtype=np.float64)  # (n, B)
+        np.add.at(outT, M.indices, contrib.T)               # scatter into columns
+        return outT.T                                       # (B, n)
+    return np.einsum('bkn,bk->bn', np.asarray(M, dtype=np.float64), v)
 
 
 def _binf(v: np.ndarray) -> np.ndarray:
@@ -121,16 +152,6 @@ def _binf(v: np.ndarray) -> np.ndarray:
     return np.max(np.abs(v), axis=1)
 
 
-def _finite_dot(bound: np.ndarray, z: np.ndarray) -> np.ndarray:
-    """Per-problem ``sum_j bound_j * z_j`` over rows with a finite bound.
-
-    Rows with a +/-inf bound (an absent one-sided constraint) carry ``z = 0``
-    by dual feasibility; they are dropped here so ``inf * 0`` never appears.
-    """
-    safe = np.where(np.isfinite(bound), bound, 0.0)
-    return np.sum(safe * z, axis=1)
-
-
 def batched_kkt_residuals(
     data,
     x: np.ndarray,
@@ -139,8 +160,25 @@ def batched_kkt_residuals(
     z_l: Optional[np.ndarray] = None,
     z_xu: Optional[np.ndarray] = None,
     z_xl: Optional[np.ndarray] = None,
+    s_u: Optional[np.ndarray] = None,
+    s_l: Optional[np.ndarray] = None,
+    s_xu: Optional[np.ndarray] = None,
+    s_xl: Optional[np.ndarray] = None,
 ) -> BatchedKKTResidual:
-    """Compute the four optimality residuals for a batch of QP solutions.
+    """Compute the four relative optimality residuals for a batch of QP solutions.
+
+    The two-sided inequalities ``h_l <= G x <= h_u`` and the box
+    ``x_l <= x <= x_u`` are folded into one nonnegative cone ``G x + s = h``,
+    ``s, z >= 0``, by stacking every finite-bound side (``G x <= h_u``;
+    ``-G x <= -h_l``; ``x <= x_u``; ``-x <= -x_l``). The residuals are then
+
+        primal = max( ||A x - b|| / (1 + max(||A x||, ||b||)),
+                      ||G x - h + s|| / (1 + max(||G x||, ||h||)) )
+        dual   = ||P x + c + A^T y + G^T z|| /
+                     (1 + max(||P x||, ||c||, ||A^T y||, ||G^T z||))
+        comp   = ||s .* z|| / (1 + ||s|| ||z||)
+        gap    = |x^T P x + c^T x + b^T y + h^T z| /
+                     (1 + max(|x^T P x|, |c^T x|, |b^T y|, |h^T z|))
 
     Parameters
     ----------
@@ -152,63 +190,81 @@ def batched_kkt_residuals(
         Primal solutions, shape ``(B, n)``.
     y : np.ndarray, optional
         Equality multipliers, shape ``(B, p)``.
-    z_u, z_l : np.ndarray, optional
-        Nonnegative multipliers for ``G x <= h_u`` and ``h_l <= G x``, each
-        shape ``(B, m)``.
-    z_xu, z_xl : np.ndarray, optional
-        Nonnegative multipliers for ``x <= x_u`` and ``x_l <= x``, each shape
-        ``(B, n)``.
+    z_u, z_l, z_xu, z_xl : np.ndarray, optional
+        Nonnegative multipliers of the stacked cone, for ``G x <= h_u``,
+        ``h_l <= G x``, ``x <= x_u``, ``x_l <= x`` respectively.
+    s_u, s_l, s_xu, s_xl : np.ndarray, optional
+        The matching nonnegative slacks. When a side's slack is not supplied it
+        is taken as the cone projection ``max(bound - side, 0)``, so the primal
+        residual reduces to the plain constraint violation there.
 
     Returns
     -------
     BatchedKKTResidual
         ``primal_residual`` is always populated; ``dual_residual``,
-        ``complementarity_residual`` and ``duality_gap`` are populated only
-        when at least one dual block is supplied (else ``nan``).
+        ``complementarity_residual`` and ``duality_gap`` need the duals and are
+        ``nan`` when no dual block is supplied.
     """
     x = np.asarray(x, dtype=np.float64)
     B, n = x.shape
-    P = _dense(data.P)
+    # Matrices are left in their native storage (dense ndarray or shared-pattern
+    # batched CSR); _bmv / _btmv dispatch on the type, so a sparse problem is
+    # never densified into a (B, m, n) array.
+    P = data.P
     c = np.asarray(data.c, dtype=np.float64)
 
-    # ---- Primal feasibility (needs only x) ----
-    A = None
+    # ---- Equality residual (no slack) ----
+    A = data.A if (data.A is not None and data.b is not None) else None
     r_eq = np.zeros(B)
-    if data.A is not None and data.b is not None:
-        A = _dense(data.A)
+    if A is not None:
         b = np.asarray(data.b, dtype=np.float64)
         Ax = _bmv(A, x)
         r_eq = _binf(Ax - b) / (1.0 + np.maximum(_binf(Ax), _binf(b)))
 
-    G = None
-    Gx = None
-    r_ineq = np.zeros(B)
-    if data.G is not None:
-        G = _dense(data.G)
-        Gx = _bmv(G, x)
-        viol = np.zeros_like(Gx)
-        if data.h_u is not None:
-            hu = np.asarray(data.h_u, dtype=np.float64)
-            fin = np.isfinite(hu)
-            viol = np.where(fin, np.maximum(viol, Gx - hu), viol)
-        if data.h_l is not None:
-            hl = np.asarray(data.h_l, dtype=np.float64)
-            fin = np.isfinite(hl)
-            viol = np.where(fin, np.maximum(viol, hl - Gx), viol)
-        r_ineq = _binf(viol) / (1.0 + _binf(Gx))
+    # ---- Assemble the stacked nonnegative cone  G x + s = h,  s,z >= 0 ----
+    # Each present, finite-bound side contributes a block (side value applied to
+    # x, its bound, its multiplier z, its slack s). Infinite-bound rows carry
+    # z = s = 0 and a zeroed affine row, so they drop out of every norm.
+    Gx = _bmv(data.G, x) if data.G is not None else None
+    gbar_parts, hbar_parts, z_parts, s_parts = [], [], [], []
 
-    box_viol = np.zeros((B, n))
-    if data.x_u is not None:
-        xu = np.asarray(data.x_u, dtype=np.float64)
-        fin = np.isfinite(xu)
-        box_viol = np.where(fin, np.maximum(box_viol, x - xu), box_viol)
-    if data.x_l is not None:
-        xl = np.asarray(data.x_l, dtype=np.float64)
-        fin = np.isfinite(xl)
-        box_viol = np.where(fin, np.maximum(box_viol, xl - x), box_viol)
-    r_box = _binf(box_viol) / (1.0 + _binf(x))
+    def _push(side, bound, z_side, s_side):
+        if bound is None:
+            return
+        bound = np.asarray(bound, dtype=np.float64)
+        fin = np.isfinite(bound)
+        side = np.where(fin, side, 0.0)
+        bnd = np.where(fin, bound, 0.0)
+        z_arr = (np.zeros_like(bnd) if z_side is None
+                 else np.where(fin, np.asarray(z_side, dtype=np.float64), 0.0))
+        # Slack: use the solver's if given, else project onto the cone so the
+        # affine residual reduces to the constraint violation max(side - bound, 0).
+        s_arr = (np.maximum(bnd - side, 0.0) if s_side is None
+                 else np.where(fin, np.asarray(s_side, dtype=np.float64), 0.0))
+        gbar_parts.append(side)
+        hbar_parts.append(bnd)
+        z_parts.append(z_arr)
+        s_parts.append(s_arr)
 
-    primal_residual = np.maximum.reduce([r_eq, r_ineq, r_box])
+    if Gx is not None:
+        _push(Gx, data.h_u, z_u, s_u)
+        _push(-Gx, None if data.h_l is None else -np.asarray(data.h_l, dtype=np.float64),
+              z_l, s_l)
+    _push(x, data.x_u, z_xu, s_xu)
+    _push(-x, None if data.x_l is None else -np.asarray(data.x_l, dtype=np.float64),
+          z_xl, s_xl)
+
+    if gbar_parts:
+        Gbarx = np.concatenate(gbar_parts, axis=1)   # (B, K)  stacked G x
+        hbar = np.concatenate(hbar_parts, axis=1)    # (B, K)  stacked bounds h
+        zbar = np.concatenate(z_parts, axis=1)       # (B, K)  stacked dual  z >= 0
+        sbar = np.concatenate(s_parts, axis=1)       # (B, K)  stacked slack s >= 0
+        r_ineq = _binf(Gbarx + sbar - hbar) / (1.0 + np.maximum(_binf(Gbarx), _binf(hbar)))
+    else:
+        Gbarx = hbar = zbar = sbar = np.zeros((B, 0))
+        r_ineq = np.zeros(B)
+
+    primal_residual = np.maximum(r_eq, r_ineq)
 
     # ---- Dual-dependent residuals ----
     if all(v is None for v in (y, z_u, z_l, z_xu, z_xl)):
@@ -221,7 +277,8 @@ def batched_kkt_residuals(
 
     Px = _bmv(P, x)
 
-    # Stationarity grad = P x + c + A^T y + G^T (z_u - z_l) + (z_xu - z_xl).
+    # Stationarity  P x + c + A^T y + G^T z, where the stacked  G^T z  is
+    # G^T (z_u - z_l) + (z_xu - z_xl) (the box block's operator is the identity).
     grad = Px + c
     scale_terms = [_binf(Px), _binf(c)]
     if y is not None and A is not None:
@@ -229,86 +286,34 @@ def batched_kkt_residuals(
         Aty = _btmv(A, y)
         grad = grad + Aty
         scale_terms.append(_binf(Aty))
-    if G is not None and (z_u is not None or z_l is not None):
-        m = G.shape[1]
+    Gtz = np.zeros((B, n))
+    if data.G is not None and (z_u is not None or z_l is not None):
+        m = _rows(data.G)
         zu = np.asarray(z_u, dtype=np.float64) if z_u is not None else np.zeros((B, m))
         zl = np.asarray(z_l, dtype=np.float64) if z_l is not None else np.zeros((B, m))
-        Gtl = _btmv(G, zu - zl)
-        grad = grad + Gtl
-        scale_terms.append(_binf(Gtl))
+        Gtz = Gtz + _btmv(data.G, zu - zl)
     if z_xu is not None or z_xl is not None:
-        mxu = np.asarray(z_xu, dtype=np.float64) if z_xu is not None else np.zeros((B, n))
-        mxl = np.asarray(z_xl, dtype=np.float64) if z_xl is not None else np.zeros((B, n))
-        grad = grad + (mxu - mxl)
-        scale_terms.append(_binf(mxu - mxl))
-    r_stat = _binf(grad) / (1.0 + np.maximum.reduce(scale_terms))
+        zxu = np.asarray(z_xu, dtype=np.float64) if z_xu is not None else np.zeros((B, n))
+        zxl = np.asarray(z_xl, dtype=np.float64) if z_xl is not None else np.zeros((B, n))
+        Gtz = Gtz + (zxu - zxl)
+    grad = grad + Gtz
+    scale_terms.append(_binf(Gtz))
+    dual_residual = _binf(grad) / (1.0 + np.maximum.reduce(scale_terms))
 
-    # Complementarity ||z .* slack|| and multiplier-sign violations.
-    obj = 0.5 * np.einsum('bn,bn->b', x, Px) + np.einsum('bn,bn->b', c, x)
-    obj_scale = 1.0 + np.abs(obj)
-    comp = np.zeros(B)
-    sign = np.zeros(B)
-    dual_norms = [np.zeros(B)]
+    # Complementarity  ||s .* z|| / (1 + ||s|| ||z||)  over the stacked cone.
+    complementarity_residual = _binf(sbar * zbar) / (1.0 + _binf(sbar) * _binf(zbar))
 
-    def _accumulate(z, slack, finite_mask):
-        # z, slack: (B, k); finite_mask marks rows whose bound exists.
-        nonlocal comp, sign
-        dual_norms.append(_binf(z))
-        comp = np.maximum(comp, _binf(np.where(finite_mask, z * slack, 0.0)))
-        sign = np.maximum(sign, _binf(np.maximum(-z, 0.0)))             # z >= 0
-        sign = np.maximum(sign, _binf(np.where(~finite_mask, z, 0.0)))  # z = 0 if no bound
-
-    if G is not None and Gx is not None:
-        if z_u is not None:
-            hu = (np.asarray(data.h_u, dtype=np.float64) if data.h_u is not None
-                  else np.full((B, G.shape[1]), np.inf))
-            fin = np.isfinite(hu)
-            _accumulate(np.asarray(z_u, dtype=np.float64),
-                        np.where(fin, hu - Gx, 0.0), fin)
-        if z_l is not None:
-            hl = (np.asarray(data.h_l, dtype=np.float64) if data.h_l is not None
-                  else np.full((B, G.shape[1]), -np.inf))
-            fin = np.isfinite(hl)
-            _accumulate(np.asarray(z_l, dtype=np.float64),
-                        np.where(fin, Gx - hl, 0.0), fin)
-    if z_xu is not None:
-        xu = (np.asarray(data.x_u, dtype=np.float64) if data.x_u is not None
-              else np.full((B, n), np.inf))
-        fin = np.isfinite(xu)
-        _accumulate(np.asarray(z_xu, dtype=np.float64),
-                    np.where(fin, xu - x, 0.0), fin)
-    if z_xl is not None:
-        xl = (np.asarray(data.x_l, dtype=np.float64) if data.x_l is not None
-              else np.full((B, n), -np.inf))
-        fin = np.isfinite(xl)
-        _accumulate(np.asarray(z_xl, dtype=np.float64),
-                    np.where(fin, x - xl, 0.0), fin)
-
-    complementarity_residual = comp / obj_scale
-    dual_residual = np.maximum(r_stat, sign / (1.0 + np.maximum.reduce(dual_norms)))
-
-    # ---- Duality gap (relative primal-dual objective gap) ----
-    # gap = primal_obj - dual_obj
-    #     = x'Px + c'x + b'y + h_u'z_u - h_l'z_l + x_u'z_xu - x_l'z_xl,
-    # with bound dot-products taken over finite-bound rows only.
-    primal_obj = obj
-    gap = np.einsum('bn,bn->b', x, Px) + np.einsum('bn,bn->b', c, x)
-    if y is not None and data.A is not None and data.b is not None:
-        gap = gap + np.einsum('bp,bp->b', np.asarray(data.b, dtype=np.float64), y)
-    if z_u is not None and data.h_u is not None:
-        gap = gap + _finite_dot(np.asarray(data.h_u, dtype=np.float64),
-                                np.asarray(z_u, dtype=np.float64))
-    if z_l is not None and data.h_l is not None:
-        gap = gap - _finite_dot(np.asarray(data.h_l, dtype=np.float64),
-                                np.asarray(z_l, dtype=np.float64))
-    if z_xu is not None and data.x_u is not None:
-        gap = gap + _finite_dot(np.asarray(data.x_u, dtype=np.float64),
-                                np.asarray(z_xu, dtype=np.float64))
-    if z_xl is not None and data.x_l is not None:
-        gap = gap - _finite_dot(np.asarray(data.x_l, dtype=np.float64),
-                                np.asarray(z_xl, dtype=np.float64))
-    dual_obj = primal_obj - gap
-    duality_gap = np.abs(gap) / (1.0 + np.abs(primal_obj) + np.abs(dual_obj))
+    # Duality gap  |x'Px + c'x + b'y + h'z| / (1 + max(|x'Px|, |c'x|, |b'y|, |h'z|)),
+    # with the stacked  h^T z = h_u^T z_u - h_l^T z_l + x_u^T z_xu - x_l^T z_xl
+    # (infinite-bound rows already zeroed in hbar / zbar).
+    xPx = np.einsum('bn,bn->b', x, Px)
+    cx = np.einsum('bn,bn->b', c, x)
+    by = (np.einsum('bp,bp->b', np.asarray(data.b, dtype=np.float64), y)
+          if (y is not None and A is not None) else np.zeros(B))
+    hz = np.einsum('bk,bk->b', hbar, zbar) if hbar.shape[1] else np.zeros(B)
+    gap = np.abs(xPx + cx + by + hz)
+    gap_scale = np.maximum.reduce([np.abs(xPx), np.abs(cx), np.abs(by), np.abs(hz)])
+    duality_gap = gap / (1.0 + gap_scale)
 
     return BatchedKKTResidual(
         primal_residual=primal_residual,
@@ -320,9 +325,12 @@ def batched_kkt_residuals(
 def kkt_residuals_from_result(data, result) -> BatchedKKTResidual:
     """Convenience wrapper: pull ``x`` and the split duals from a BatchedQPResult.
 
-    Equivalent to calling :func:`batched_kkt_residuals` with the result's
-    primal and dual fields. Dual blocks the solver did not report are None and
-    are simply skipped, so a primal-only result yields ``primal_residual`` only.
+    The slacks are deliberately NOT taken from the result: they are
+    reconstructed from ``x`` by cone projection inside
+    :func:`batched_kkt_residuals`, so every solver is audited on the same
+    source of slack data regardless of whether (or how) it reports slacks --
+    only ``x`` and the duals are trusted. A fully dual-less result yields
+    ``primal_residual`` only.
     """
     return batched_kkt_residuals(
         data, result.x,

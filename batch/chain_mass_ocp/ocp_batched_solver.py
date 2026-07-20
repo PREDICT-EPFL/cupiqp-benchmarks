@@ -31,11 +31,6 @@ from batched_solver_interface import BatchedQPSolver, SOLVER_COLORS  # noqa: E40
 from typedef import BatchedQPResult  # noqa: E402
 from chain_mass_batched_problem import OcpBatchSpec  # noqa: E402
 
-# Large finite bound used to leave the stage-0 state effectively unconstrained:
-# x_0 is pinned by the initial-condition equality, so its box must not bind.
-_FREE_BOUND = 1e8
-
-
 class CupiqpOcpBatchedSolver(BatchedQPSolver):
     """cuPIQP OCP (multistage) solver, batched over ``batch_size = B``.
 
@@ -45,8 +40,10 @@ class CupiqpOcpBatchedSolver(BatchedQPSolver):
     """
 
     def __init__(self, spec: OcpBatchSpec, tol_abs: float = 1e-6,
-                 max_iter: int = 300, dtype: str = "float64"):
-        super().__init__(tol_abs=tol_abs, max_iter=max_iter, dtype=dtype)
+                 tol_rel: float = 1e-12, max_iter: int = 300,
+                 dtype: str = "float64"):
+        super().__init__(tol_abs=tol_abs, tol_rel=tol_rel,
+                         max_iter=max_iter, dtype=dtype)
         self._spec = spec
 
     @property
@@ -71,8 +68,6 @@ class CupiqpOcpBatchedSolver(BatchedQPSolver):
         self._ubx = cp.full(nx, spec.nx_max)
         self._lbu = cp.full(nu, -spec.nu_max)
         self._ubu = cp.full(nu, spec.nu_max)
-        self._lbx0 = cp.full(nx, -_FREE_BOUND)
-        self._ubx0 = cp.full(nx, _FREE_BOUND)
 
     @nvtx.annotate("cupiqp-ocp::setup", color=SOLVER_COLORS["cupiqp"])
     def setup(self) -> None:
@@ -83,7 +78,7 @@ class CupiqpOcpBatchedSolver(BatchedQPSolver):
         s = cupiqp.OcpSolver(dtype=self.dtype)
         s.settings.max_iter = self.max_iter
         s.settings.eps_abs = self.tol_abs
-        s.settings.eps_rel = 1e-10
+        s.settings.eps_rel = self.tol_rel
         s.settings.verbose = False
         s.setup(N=N, nx=nx, nu=nu, ng=0,
                 idxbx=list(range(nx)), idxbu=list(range(nu)),
@@ -99,13 +94,13 @@ class CupiqpOcpBatchedSolver(BatchedQPSolver):
             s.set("R", k, self._R)
             s.set("lbu", k, self._lbu)
             s.set("ubu", k, self._ubu)
-            # State bounds: stage 0 left free (x_0 pinned by x0), stages >=1 boxed.
-            if k == 0:
-                s.set("lbx", k, self._lbx0)
-                s.set("ubx", k, self._ubx0)
-            else:
-                s.set("lbx", k, self._lbx)
-                s.set("ubx", k, self._ubx)
+            # State box: same +/-nx_max at every stage, including stage 0. The
+            # stage-0 state is pinned by the initial-condition equality (set via
+            # "x0" below), so this box is non-binding there; using the same
+            # well-scaled bound as the other stages -- rather than a huge value
+            # -- keeps the interior-point start near the central path.
+            s.set("lbx", k, self._lbx)
+            s.set("ubx", k, self._ubx)
         # Terminal stage N: terminal cost and state box.
         s.set("Q", N, self._QN)
         s.set("lbx", N, self._lbx)

@@ -1,10 +1,13 @@
 """
 Plot the batched chain-of-mass OCP-QP benchmark results.
 
-Produces two PDFs next to the input JSON:
+Produces three PDFs next to the input JSON, in the line+marker style shared with
+``projection_to_polyhedron``:
 
-    {prefix}_solve_time.pdf   -- median solve time vs batch size (grouped bars)
-    {prefix}_throughput.pdf   -- throughput (QPs/s) vs batch size (log-log)
+    {prefix}_performance.pdf   -- solve time (left) and speedup over HPIPM
+                                  (right) vs batch size, side by side.
+    {prefix}_throughput.pdf    -- throughput (QPs/s) vs batch size.
+    {prefix}_iterations.pdf    -- max IPM iterations vs batch size.
 
 Usage:
     python plot_results.py results/cfg01_M3_N20_B64-2048.json --no-show
@@ -17,19 +20,24 @@ from pathlib import Path
 import numpy as np
 
 
-SOLVER_NAMES = ["cupiqp-ocp", "cupiqp-sparse", "piqp-multistage", "hpipm"]
+SOLVER_NAMES = ["cupiqp-ocp", "cupiqp-sparse", "piqp-multistage", "cuclarabel",
+                "hpipm", "qoco-gpu"]
 
 _PLOT_COLORS = {
     "cupiqp-ocp":      "#1f77b4",
     "cupiqp-sparse":   "#d62728",
     "piqp-multistage": "#9467bd",
+    "cuclarabel":      "#ff7f0e",
     "hpipm":           "#2ca02c",
+    "qoco-gpu":        "#8c564b",
 }
 _PLOT_MARKERS = {
     "cupiqp-ocp":      "o",
     "cupiqp-sparse":   "P",
     "piqp-multistage": "D",
+    "cuclarabel":      "^",
     "hpipm":           "s",
+    "qoco-gpu":        "v",
 }
 
 # LaTeX-friendly display names for the legend.
@@ -37,7 +45,9 @@ _PLOT_LABELS = {
     "cupiqp-ocp":      r"cuPIQP-OCP",
     "cupiqp-sparse":   r"cuPIQP-sparse",
     "piqp-multistage": r"PIQP-multistage",
+    "cuclarabel":      r"cuClarabel",
     "hpipm":           r"HPIPM",
+    "qoco-gpu":        r"QOCO-GPU",
 }
 
 
@@ -48,6 +58,119 @@ def _ordered_active(results):
         if name in results
         and not np.all(np.isnan(np.array(results[name]["solve_median"], dtype=float)))
     ]
+
+
+def _style_log_batch_axis(ax, B, batch_sizes):
+    """Log x-axis with the batch sizes as the only major ticks."""
+    from matplotlib.ticker import NullLocator
+    ax.set_xscale("log")
+    ax.set_xticks(B)
+    ax.set_xticklabels([str(b) for b in batch_sizes])
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_xlim(B.min() * 0.85, B.max() * 1.35)
+
+
+def _despine(ax):
+    """Drop the top and right spines so the panel is not boxed in."""
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def _plot_solve_time(ax, results, active, B):
+    """Solve-time (ms) line+marker series."""
+    for name in active:
+        median = np.array(results[name]["solve_median"], dtype=float)
+        stderr = np.array(results[name]["solve_stderr"], dtype=float)
+        ax.errorbar(B, median,
+                    yerr=np.where(np.isfinite(stderr), np.abs(stderr), 0.0),
+                    color=_PLOT_COLORS.get(name, "k"),
+                    marker=_PLOT_MARKERS.get(name, "o"),
+                    label=_PLOT_LABELS.get(name, name),
+                    linewidth=1.8, markersize=7, capsize=2)
+    ax.set_ylabel(r"Solve time (ms)")
+    ax.set_yscale("log")
+    _y_lo, _y_hi = ax.get_ylim()
+    ax.set_ylim(_y_lo, _y_hi * 1.5)
+
+
+def _plot_throughput(ax, results, active, B):
+    """Throughput (QPs/s) line+marker series."""
+    for name in active:
+        tp = np.array(results[name]["throughput"], dtype=float)
+        tp_se = np.array(results[name]["throughput_stderr"], dtype=float)
+        if np.all(np.isnan(tp)):
+            continue
+        ax.errorbar(B, tp, yerr=tp_se,
+                    color=_PLOT_COLORS.get(name, "k"),
+                    marker=_PLOT_MARKERS.get(name, "o"),
+                    label=_PLOT_LABELS.get(name, name),
+                    linewidth=1.8, markersize=7, capsize=2)
+    ax.set_ylabel(r"Throughput (QPs/s)")
+    ax.set_yscale("log")
+
+
+def _plot_speedup(ax, results, active, B):
+    """Speedup over HPIPM (t_HPIPM / t_solver) line+marker series, linear y.
+
+    HPIPM is the reference, so it plots as the flat speedup = 1 line drawn in its
+    own colour/marker (matching its entry in the solve-time legend). The area
+    between each GPU-solver curve and that parity line is shaded where the curve
+    exceeds 1, and each GPU solver is annotated with its speedup at the largest
+    batch size it solved.
+    """
+    from matplotlib.ticker import AutoMinorLocator
+
+    reference = "hpipm"
+    if reference not in results:
+        return
+    ref = np.array(results[reference]["solve_median"], dtype=float)
+    # HPIPM itself is the parity line at speedup = 1, styled like the solve-time
+    # plot so the shared legend entry reads across both panels.
+    ax.plot(B, np.ones_like(B),
+            color=_PLOT_COLORS.get(reference, "0.5"),
+            marker=_PLOT_MARKERS.get(reference, "s"),
+            label=_PLOT_LABELS.get(reference, reference),
+            linewidth=1.8, markersize=7, zorder=2)
+    all_speedups = []
+    for name in active:
+        if name == reference:
+            continue
+        tgt = np.array(results[name]["solve_median"], dtype=float)
+        speedup = np.where((tgt > 0) & np.isfinite(ref), ref / tgt, np.nan)
+        finite = np.isfinite(speedup)
+        if not finite.any():
+            continue
+        all_speedups.append(speedup[finite])
+        color = _PLOT_COLORS.get(name, "k")
+        # Shade between the parity line and the curve, only where speedup >= 1.
+        ax.fill_between(B, 1.0, speedup, where=finite & (speedup >= 1.0),
+                        color=color, alpha=0.15, linewidth=0, zorder=1)
+        ax.plot(B, speedup,
+                color=color,
+                marker=_PLOT_MARKERS.get(name, "o"),
+                label=_PLOT_LABELS.get(name, name),
+                linewidth=1.8, markersize=7, zorder=3)
+        # Mark the speedup at the largest batch size (the last finite point,
+        # so a solver that ran out of memory at the top B is annotated at the
+        # largest B it actually solved), not the peak speedup. Only the cuPIQP
+        # solvers get a number; the baselines' curves speak for themselves.
+        if name in ("cupiqp-ocp", "cupiqp-sparse"):
+            j = int(np.nonzero(finite)[0][-1])
+            ax.annotate(rf"${speedup[j]:.1f}\times$", xy=(B[j], speedup[j]),
+                        xytext=(0, 7), textcoords="offset points",
+                        ha="center", va="bottom", fontsize=12, color=color,
+                        zorder=4)
+    ax.set_ylabel(r"Speedup over HPIPM")
+    # Linear y-axis (matplotlib default); include any sub-1 dips and the parity
+    # line, with extra headroom above the peak for the annotations.
+    if all_speedups:
+        flat = np.concatenate(all_speedups)
+        lo, hi = min(1.0, float(flat.min())), float(flat.max())
+        pad = 0.05 * (hi - lo)
+        ax.set_ylim(lo - pad, hi + 4.0 * pad)
+    # Minor ticks on y only (the x-axis keeps its explicit batch-size ticks), so
+    # the minor grid drawn by the caller has something to hang on.
+    ax.yaxis.set_minor_locator(AutoMinorLocator())
 
 
 def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
@@ -70,106 +193,92 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     })
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    M, N = params.get("M"), params.get("N")
-    title = (rf"Chain-of-mass OCP-QP: $M={M}$, $N={N}$ "
-             rf"($n_x={params.get('nx')}$, $n_u={params.get('nu')}$)")
-
     active = _ordered_active(results)
-    n_solvers = max(len(active), 1)
-    n_groups = len(batch_sizes)
-    group_centers = np.arange(n_groups, dtype=np.float64)
-    bar_width = 0.8 / n_solvers
-
-    # ---- Figure 1: solve-time marker+line -----------------------------
     B = np.array(batch_sizes, dtype=float)
-    fig1, ax = plt.subplots(figsize=(7.0, 5.0))
-    for name in active:
-        median = np.array(results[name]["solve_median"], dtype=float)
-        stderr = np.array(results[name]["solve_stderr"], dtype=float)
-        ax.errorbar(B, median, yerr=np.where(np.isfinite(stderr), np.abs(stderr), 0.0),
-                    color=_PLOT_COLORS.get(name, "k"),
-                    marker=_PLOT_MARKERS.get(name, "o"),
-                    label=_PLOT_LABELS.get(name, name),
-                    linewidth=1.8, markersize=7, capsize=2)
-    ax.set_xlabel(r"Batch size $B$")
-    ax.set_ylabel(r"Solve time (ms)")
-    ax.set_xscale("log")
-    ax.set_yscale("log")
-    ax.set_xticks(B)
-    ax.set_xticklabels([str(b) for b in batch_sizes])
-    # Keep the custom batch-size major ticks on x, but allow y minor ticks so the
-    # log y-axis can carry a minor grid.
-    from matplotlib.ticker import NullLocator
-    ax.xaxis.set_minor_locator(NullLocator())
-    ax.set_xlim(B.min() * 0.85, B.max() * 1.35)
-    ax.set_title(title)
 
-    # ---- speedup arrows: cuPIQP-OCP vs HPIPM, per batch size ----------
-    # A double-headed arrow links the cuPIQP-OCP point up to the HPIPM point at
-    # each batch size, annotated with the speedup factor (HPIPM / cuPIQP-OCP).
-    # The arrow is offset slightly right of the data points to stay legible.
-    if "cupiqp-ocp" in active and "hpipm" in active:
-        ocp_med = np.array(results["cupiqp-ocp"]["solve_median"], dtype=float)
-        hp_med = np.array(results["hpipm"]["solve_median"], dtype=float)
-        for g in range(n_groups):
-            lo, hi = ocp_med[g], hp_med[g]
-            if not (np.isfinite(lo) and np.isfinite(hi) and lo > 0 and hi > lo):
-                continue
-            speedup = hi / lo
-            xa = B[g] * 1.10
-            ax.annotate(
-                "", xy=(xa, hi), xytext=(xa, lo),
-                arrowprops=dict(arrowstyle="<->", color="black",
-                                lw=1.2, shrinkA=0, shrinkB=0),
-                zorder=3,
-            )
-            label = (rf"${speedup:.0f}\times$" if speedup >= 10
-                     else rf"${speedup:.1f}\times$")
-            ax.text(
-                xa, np.sqrt(lo * hi), label,
-                ha="center", va="center", fontsize=11, color="black",
-                bbox=dict(boxstyle="round,pad=0.15", facecolor="white",
-                          edgecolor="none", alpha=0.9),
-                zorder=4,
-            )
-    _y_lo, _y_hi = ax.get_ylim()
-    ax.set_ylim(_y_lo, _y_hi * 2.0)
-    leg = ax.legend(loc="upper left", ncol=2, frameon=True)
+    # ---- Figure 1: solve time | speedup over HPIPM --------------------
+    fig1, (axL, axR) = plt.subplots(1, 2, figsize=(13.0, 5.0))
+
+    _plot_solve_time(axL, results, active, B)
+    axL.set_xlabel(r"Batch size $B$")
+    _style_log_batch_axis(axL, B, batch_sizes)
+    axL.grid(True, which="major", alpha=0.5)
+    axL.grid(True, which="minor", axis="y", alpha=0.2)
+    axL.set_axisbelow(True)
+    _despine(axL)
+
+    _plot_speedup(axR, results, active, B)
+    axR.set_xlabel(r"Batch size $B$")
+    _style_log_batch_axis(axR, B, batch_sizes)
+    axR.grid(True, which="major", alpha=0.5)
+    axR.grid(True, which="minor", axis="y", alpha=0.2)
+    axR.set_axisbelow(True)
+    _despine(axR)
+
+    # Shared legend on top (drawn from the solve-time panel, which has every
+    # active solver, including the HPIPM reference absent from the speedup panel).
+    handles, labels = axL.get_legend_handles_labels()
+    leg = fig1.legend(handles, labels, loc="upper center",
+                      bbox_to_anchor=(0.5, 1.00), ncol=len(active),
+                      frameon=True, columnspacing=1.4, handletextpad=0.4)
     leg.get_frame().set_facecolor("white")
     leg.get_frame().set_edgecolor("none")
-    ax.grid(True, which="major", alpha=0.5)
-    ax.grid(True, which="minor", axis="y", alpha=0.2)
-    ax.set_axisbelow(True)
-    fig1.tight_layout()
-    out_t = out_dir / f"{prefix}_solve_time.pdf"
-    fig1.savefig(out_t, bbox_inches="tight")
-    print(f"Figure saved to {out_t}")
+    fig1.tight_layout(rect=[0, 0, 1, 0.95])
+    out_st = out_dir / f"{prefix}_performance.pdf"
+    fig1.savefig(out_st, bbox_inches="tight")
+    print(f"Figure saved to {out_st}")
 
-    # ---- Figure 2: throughput log-log ---------------------------------
-    fig2, ax2 = plt.subplots(figsize=(6.5, 4.5))
-    B = np.array(batch_sizes, dtype=float)
-    for name in active:
-        tp = np.array(results[name]["throughput"], dtype=float)
-        tp_se = np.array(results[name]["throughput_stderr"], dtype=float)
-        if np.all(np.isnan(tp)):
-            continue
-        ax2.errorbar(B, tp, yerr=tp_se,
-                     color=_PLOT_COLORS.get(name, "k"),
-                     marker=_PLOT_MARKERS.get(name, "o"),
-                     linewidth=1.5, markersize=6, capsize=2,
-                     label=_PLOT_LABELS.get(name, name))
-    ax2.set_xlabel(r"Batch size $B$")
-    ax2.set_ylabel(r"Throughput (QPs/s)")
-    ax2.set_xscale("log")
-    ax2.set_yscale("log")
-    ax2.set_title(title)
-    ax2.legend(loc="best", frameon=True)
-    ax2.grid(True, which="major", alpha=0.5)
-    ax2.grid(True, which="minor", alpha=0.2)
-    fig2.tight_layout()
+    # ---- Figure 2: throughput vs batch size ---------------------------
+    figT, axT = plt.subplots(figsize=(7.0, 5.0))
+    _plot_throughput(axT, results, active, B)
+    axT.set_xlabel(r"Batch size $B$")
+    _style_log_batch_axis(axT, B, batch_sizes)
+    axT.legend(loc="best", frameon=True)
+    axT.grid(True, which="major", alpha=0.5)
+    axT.grid(True, which="minor", axis="y", alpha=0.2)
+    axT.set_axisbelow(True)
+    _despine(axT)
+    figT.tight_layout()
     out_tp = out_dir / f"{prefix}_throughput.pdf"
-    fig2.savefig(out_tp, bbox_inches="tight")
+    figT.savefig(out_tp, bbox_inches="tight")
     print(f"Figure saved to {out_tp}")
+
+    # ---- Figure 3: max IPM iterations vs batch size -------------------
+    iter_cap = float(params.get("max_iter", 300))
+    fig2, ax2 = plt.subplots(figsize=(7.0, 5.0))
+    plotted_any = False
+    max_seen = 0.0
+    for name in active:
+        iters = np.array(results[name].get("n_iter_max", [-1] * len(B)),
+                         dtype=float)
+        iters = np.where(iters >= 0, iters, np.nan)
+        if np.all(np.isnan(iters)):
+            continue                          # solver never exposes iter info
+        plotted_any = True
+        max_seen = max(max_seen, float(np.nanmax(iters)))
+        ax2.plot(B, iters,
+                 color=_PLOT_COLORS.get(name, "k"),
+                 marker=_PLOT_MARKERS.get(name, "o"),
+                 label=_PLOT_LABELS.get(name, name),
+                 linewidth=1.8, markersize=8)
+    # Dashed cap line where the solver gives up -- only when it sits close
+    # enough to the data to be informative; otherwise it just squashes the
+    # markers against the bottom of the axis.
+    if iter_cap <= 2.0 * max(max_seen, 1.0):
+        ax2.axhline(iter_cap, linestyle="--", color="black", linewidth=0.9,
+                    alpha=0.9, label=r"iteration cap")
+    ax2.set_xlabel(r"Batch size $B$")
+    ax2.set_ylabel(r"Max IPM iterations")
+    _style_log_batch_axis(ax2, B, batch_sizes)
+    if plotted_any:
+        ax2.legend(loc="best", frameon=True)
+    ax2.grid(True, which="major", alpha=0.5)
+    ax2.set_axisbelow(True)
+    _despine(ax2)
+    fig2.tight_layout()
+    out_it = out_dir / f"{prefix}_iterations.pdf"
+    fig2.savefig(out_it, bbox_inches="tight")
+    print(f"Figure saved to {out_it}")
 
     if show:
         plt.show()
