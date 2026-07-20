@@ -19,7 +19,7 @@
 # natively batched cuPIQP per-QP iteration counts
 # (results[cupiqp-sparse][n_iter_per_qp]).
 #
-# qoco-gpu and moreau-torch cannot run in this env (cuDSS 0.8, needed by
+# qoco-gpu and moreau cannot run in this env (cuDSS 0.8, needed by
 # cuPIQP); both are built against cuDSS 0.7. So per config, right after the
 # main sweep, they run in the "$QOCO_ENV" conda env (cuDSS 0.7) and their
 # results are merged into that config's <tag>.json BEFORE the plots are drawn,
@@ -46,7 +46,7 @@ cd "$SCRIPT_DIR"
 
 PYTHON="${PYTHON:-python}"
 
-# qoco-gpu and moreau-torch run in a SEPARATE conda env: both are built against
+# qoco-gpu and moreau run in a SEPARATE conda env: both are built against
 # cuDSS 0.7.x, but this env pins cuDSS 0.8 for cuPIQP (via nvmath) and the two
 # cuDSS majors share a soname, so they cannot coexist in one process. After the
 # main sweep we run them in "$QOCO_ENV" (which must provide qoco / moreau +
@@ -105,7 +105,7 @@ DATASET_DIR="${RESULTS_DIR}/datasets"
 mkdir -p "$DATASET_DIR"
 
 # Which cuDSS-0.7 solvers are actually runnable in the qoco env (qoco-gpu,
-# moreau-torch -- whichever are importable there). Detected once, used per
+# moreau -- whichever are importable there). Detected once, used per
 # config right after the main sweep.
 CUDSS07_SOLVERS=()
 if [[ "$RUN_QOCO" -eq 1 ]]; then
@@ -113,7 +113,7 @@ if [[ "$RUN_QOCO" -eq 1 ]]; then
         CUDSS07_SOLVERS+=("qoco-gpu")
     fi
     if qoco_python -c "import moreau, torch" >/dev/null 2>&1; then
-        CUDSS07_SOLVERS+=("moreau-torch")
+        CUDSS07_SOLVERS+=("moreau" "moreau-stacked")
     fi
     if [[ ${#CUDSS07_SOLVERS[@]} -eq 0 ]]; then
         echo "conda env '$QOCO_ENV' has neither qoco nor moreau importable; the"
@@ -181,7 +181,7 @@ for cfg in "${CONFIGS[@]}"; do
             "${forwarded[@]}" \
             || echo "  WARNING: benchmark_projection.py exited non-zero (partial results kept)"
 
-        # cuDSS-0.7 solvers (qoco-gpu, moreau-torch) for THIS config, right
+        # cuDSS-0.7 solvers (qoco-gpu, moreau) for THIS config, right
         # after the main sweep: they run in the "$QOCO_ENV" conda env into a
         # temporary side JSON, which is then folded into the main <tag>.json,
         # so the plots below (and the iteration figure at the end) see the

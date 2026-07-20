@@ -27,9 +27,12 @@ and batch size ``B`` it draws:
     comparison (same IP algorithm and sparse backend as the native run),
   * an open up-triangle at ``cuclarabel``        -- supplementary,
   * an open down-triangle at ``qoco-gpu``        -- supplementary,
-  * an open diamond at ``moreau-torch``          -- supplementary (natively
+  * an open diamond at ``moreau``          -- supplementary (natively
     batched like cuPIQP, so its count is the max over the batch's own
-    trajectories, not a stacked coupling count).
+    trajectories, not a stacked coupling count),
+  * an open thin diamond at ``moreau-stacked`` -- supplementary; the
+    stacked counterpart of moreau, so together they give a second
+    same-algorithm native-vs-stacked pair.
 
 Output (per the paper's request):
   * ``iteration_distribution_native_vs_stacked.pdf``  (vector, for LaTeX)
@@ -63,11 +66,11 @@ def _panel_letter(i: int) -> str:
 # JSON solver keys.
 NATIVE_KEY = "cupiqp-sparse"
 STACKED_PRIMARY = "cupiqp-sparse-stacked"
-STACKED_SECONDARY = ["cuclarabel", "qoco-gpu"]
+STACKED_SECONDARY = ["cuclarabel", "qoco-gpu", "moreau-stacked"]
 # Natively batched solvers drawn as supplementary max-over-batch lines (their
 # counts are per-QP maxima like the native cuPIQP diamond, NOT stacked
 # coupling counts).
-BATCHED_SECONDARY = ["moreau-torch"]
+BATCHED_SECONDARY = ["moreau"]
 
 # Canonical solver order used to assign per-solver colors. This MUST mirror the
 # SOLVER_NAMES list in plot_results.py / plot_results_lineplot.py (NOT the one
@@ -76,10 +79,10 @@ BATCHED_SECONDARY = ["moreau-torch"]
 # LAST). Colors are matplotlib's default-cycle color at each solver's index
 # among those actually present (non-all-NaN solve_median) in a config's JSON, so
 # every solver here gets exactly the color it has in the solve-time / throughput
-# figures. Absent entries (e.g. moreau-torch, qoco-gpu) are simply skipped.
-SOLVER_NAMES_CANON = ["cupiqp-dense", "cupiqp-sparse", "qpax", "moreau-torch",
+# figures. Absent entries (e.g. moreau, qoco-gpu) are simply skipped.
+SOLVER_NAMES_CANON = ["cupiqp-dense", "cupiqp-sparse", "qpax", "moreau",
                       "piqp-dense", "piqp-sparse", "cupiqp-sparse-stacked",
-                      "cuclarabel", "qoco-gpu"]
+                      "cuclarabel", "qoco-gpu", "moreau-stacked"]
 
 # ----------------------------------------------------------------------
 # Styling (paper conventions: usetex serif, restrained fonts / line widths).
@@ -94,6 +97,7 @@ COL_CUCLARABEL = "#7f8c8d"
 COL_QOCO = "#9b8fb0"
 COL_QPAX = "#5b8c5a"
 COL_MOREAU = "#8c6d31"
+COL_MOREAU_STK = "slategray"
 
 
 def solver_color_map(d: dict) -> dict:
@@ -264,15 +268,15 @@ def build_report(configs: dict) -> tuple[str, dict, list]:
          "iteration counts are SUPPLEMENTARY and not one-to-one comparable.")
     emit("NOTE: qpax runs a FIXED iteration budget (= max_iter) with no adaptive "
          "termination, so its 'iter' is the cap, not a convergence count.")
-    emit("NOTE: moreau-torch is natively batched (adaptive termination); its "
+    emit("NOTE: moreau is natively batched (adaptive termination); its "
          "'iter' is the max over the batch's own per-QP trajectories, so it is "
          "comparable to nat_max, not to the stacked counts.")
     emit("")
 
     header = (f"{'n':>4} {'l':>4} {'B':>6} | {'nat_med':>7} {'nat_p25':>7} "
               f"{'nat_p75':>7} {'nat_p95':>7} {'nat_max':>7} | {'cupiqp_stk':>10} "
-              f"{'dN':>5} {'dN%':>7} | {'cuclar':>7} {'qoco':>6} {'moreau':>7} "
-              f"{'qpax':>6} | {'n_valid':>7}")
+              f"{'dN':>5} {'dN%':>7} | {'cuclar':>7} {'qoco':>6} {'mor_stk':>7} "
+              f"{'moreau':>7} {'qpax':>6} | {'n_valid':>7}")
 
     stats: dict = {}
     for ci, key in enumerate(configs):
@@ -312,7 +316,8 @@ def build_report(configs: dict) -> tuple[str, dict, list]:
             cup = stacked_at(d, STACKED_PRIMARY, bi)
             cuc = stacked_at(d, "cuclarabel", bi)
             qoc = stacked_at(d, "qoco-gpu", bi)
-            mor = stacked_at(d, "moreau-torch", bi)  # native max-over-batch
+            mor = stacked_at(d, "moreau", bi)  # native max-over-batch
+            mstk = stacked_at(d, "moreau-stacked", bi)
             qpx = stacked_at(d, "qpax", bi)   # native, but fixed-budget (= max_iter)
 
             # Validation 2: native max and cuPIQP-stacked span the same pool.
@@ -338,12 +343,13 @@ def build_report(configs: dict) -> tuple[str, dict, list]:
             stats[key]["rows"][B] = dict(
                 nat_med=med, nat_p25=p25, nat_p75=p75, nat_p95=p95, nat_max=nmax,
                 cupiqp_stk=cup, dN=dN, dN_rel=dN_rel, cuclarabel=cuc, qoco=qoc,
-                moreau=mor, qpax=qpx, n_valid=int(valid.shape[0]))
+                moreau_stk=mstk, moreau=mor, qpax=qpx, n_valid=int(valid.shape[0]))
             emit(f"{n:>4} {l:>4} {B:>6} | {med:>7.1f} {p25:>7.1f} {p75:>7.1f} "
                  f"{p95:>7.1f} {nmax:>7d} | "
                  f"{('%d'%cup) if cup is not None else '--':>10} {dN_s:>5} {dNr_s:>7} "
                  f"| {('%d'%cuc) if cuc is not None else '--':>7} "
                  f"{('%d'%qoc) if qoc is not None else '--':>6} "
+                 f"{('%d'%mstk) if mstk is not None else '--':>7} "
                  f"{('%d'%mor) if mor is not None else '--':>7} "
                  f"{('%d'%qpx) if qpx is not None else '--':>6} | {valid.shape[0]:>7d}")
 
@@ -440,7 +446,8 @@ def make_figure(configs: dict, stats: dict, out_pdf: Path, use_tex: bool,
         stk_color = cmap.get(STACKED_PRIMARY, COL_CUPIQP_STK)
         cuc_color = cmap.get("cuclarabel", COL_CUCLARABEL)
         qoco_color = cmap.get("qoco-gpu", COL_QOCO)
-        moreau_color = cmap.get("moreau-torch", COL_MOREAU)
+        moreau_color = cmap.get("moreau", COL_MOREAU)
+        moreau_stk_color = cmap.get("moreau-stacked", COL_MOREAU_STK)
         qpax_color = cmap.get("qpax", COL_QPAX)
         native_face = _lighten(native_color)
         max_iter = int(d.get("params", {}).get("max_iter", 10 ** 9))
@@ -489,6 +496,11 @@ def make_figure(configs: dict, stats: dict, out_pdf: Path, use_tex: bool,
             ax.plot(xs, ys, linestyle="-", linewidth=0.8, marker="v", markersize=4.5,
                     markerfacecolor="none", markeredgewidth=0.9,
                     color=qoco_color, zorder=3)
+        xs, ys = _series("moreau_stk")            # open thin diamond (stacked)
+        if xs:
+            ax.plot(xs, ys, linestyle="-", linewidth=0.8, marker="d", markersize=4.5,
+                    markerfacecolor="none", markeredgewidth=0.9,
+                    color=moreau_stk_color, zorder=3)
         xs, ys = _series("moreau")                # open diamond (native max)
         if xs:
             ax.plot(xs, ys, linestyle="-", linewidth=0.8, marker="D", markersize=4.0,
@@ -540,9 +552,10 @@ def make_figure(configs: dict, stats: dict, out_pdf: Path, use_tex: bool,
             # moreau terminates adaptively, so it normally belongs to the main
             # cluster -- but where it rides the iteration cap it sits with qpax
             # in the top band, not stretched into the main band.
-            if row.get("moreau") is not None:
-                (high_vals if row["moreau"] >= max_iter
-                 else main_vals).append(float(row["moreau"]))
+            for f in ("moreau", "moreau_stk"):
+                if row.get(f) is not None:
+                    (high_vals if row[f] >= max_iter
+                     else main_vals).append(float(row[f]))
             if row.get("qpax") is not None:
                 high_vals.append(float(row["qpax"]))
 
@@ -662,7 +675,8 @@ def make_figure(configs: dict, stats: dict, out_pdf: Path, use_tex: bool,
     stk_c = rep.get(STACKED_PRIMARY, COL_CUPIQP_STK)
     cuc_c = rep.get("cuclarabel", COL_CUCLARABEL)
     qoco_c = rep.get("qoco-gpu", COL_QOCO)
-    moreau_c = rep.get("moreau-torch", COL_MOREAU)
+    moreau_c = rep.get("moreau", COL_MOREAU)
+    moreau_stk_c = rep.get("moreau-stacked", COL_MOREAU_STK)
     qpax_c = rep.get("qpax", COL_QPAX)
     legend_handles = [
         Patch(facecolor=_lighten(nat_c), edgecolor=nat_c, linewidth=0.7,
@@ -682,6 +696,9 @@ def make_figure(configs: dict, stats: dict, out_pdf: Path, use_tex: bool,
         Line2D([0], [0], linestyle="-", linewidth=0.8, marker="D", markersize=4.0,
                markerfacecolor="none", markeredgewidth=0.9, color=moreau_c,
                label=r"Moreau (batched)"),
+        Line2D([0], [0], linestyle="-", linewidth=0.8, marker="d", markersize=4.5,
+               markerfacecolor="none", markeredgewidth=0.9, color=moreau_stk_c,
+               label=r"Moreau (stacked)"),
         Line2D([0], [0], linestyle="--", linewidth=0.8, marker="s", markersize=4.0,
                color=qpax_c, label=r"qpax"),
     ]

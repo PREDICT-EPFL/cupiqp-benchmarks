@@ -20,12 +20,16 @@ from pathlib import Path
 import numpy as np
 
 
-SOLVER_NAMES = ["cupiqp-ocp", "cupiqp-sparse", "piqp-multistage", "cuclarabel",
-                "hpipm", "qoco-gpu"]
+# moreau sits with the natively batched solvers (one IP trajectory per
+# QP, like cuPIQP) -- NOT with the stacked block-diagonal ones (cuclarabel,
+# qoco-gpu); it consumes the flat per-QP sparse data but batches natively.
+SOLVER_NAMES = ["cupiqp-ocp", "cupiqp-sparse", "moreau", "piqp-multistage",
+                "cuclarabel", "hpipm", "qoco-gpu"]
 
 _PLOT_COLORS = {
     "cupiqp-ocp":      "#1f77b4",
     "cupiqp-sparse":   "#d62728",
+    "moreau":    "#e377c2",
     "piqp-multistage": "#9467bd",
     "cuclarabel":      "#ff7f0e",
     "hpipm":           "#2ca02c",
@@ -34,7 +38,8 @@ _PLOT_COLORS = {
 _PLOT_MARKERS = {
     "cupiqp-ocp":      "o",
     "cupiqp-sparse":   "P",
-    "piqp-multistage": "D",
+    "moreau":    "D",
+    "piqp-multistage": "d",
     "cuclarabel":      "^",
     "hpipm":           "s",
     "qoco-gpu":        "v",
@@ -44,6 +49,7 @@ _PLOT_MARKERS = {
 _PLOT_LABELS = {
     "cupiqp-ocp":      r"cuPIQP-OCP",
     "cupiqp-sparse":   r"cuPIQP-sparse",
+    "moreau":    r"Moreau",
     "piqp-multistage": r"PIQP-multistage",
     "cuclarabel":      r"cuClarabel",
     "hpipm":           r"HPIPM",

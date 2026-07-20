@@ -27,7 +27,7 @@ _repo_root = str(Path(__file__).resolve().parent.parent.parent)
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from batched_solver_interface import BatchedQPSolver, SOLVER_COLORS  # noqa: E402
+from solver_interface import BatchedQPSolver, SOLVER_COLORS  # noqa: E402
 from typedef import BatchedQPResult  # noqa: E402
 from chain_mass_batched_problem import OcpBatchSpec  # noqa: E402
 

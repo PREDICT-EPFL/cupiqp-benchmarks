@@ -24,18 +24,19 @@ FORCE_ITER_BREAK = False
 # Left-to-right / legend order: the batched GPU solvers first
 # (cupiqp-dense, cupiqp-sparse, qpax), then the CPU baselines
 # (piqp-dense, piqp-sparse), and finally the block-diagonal "stacked" mega-QP
-# solvers (cupiqp-sparse-stacked, cuclarabel, qoco-gpu).
+# solvers (cupiqp-sparse-stacked, cuclarabel, qoco-gpu, moreau-stacked).
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
     "qpax",
-    "moreau-torch",
+    "moreau",
     # "qpth",  # retained in style tables for historical results
     "piqp-dense",
     "piqp-sparse",
     "cupiqp-sparse-stacked",
     "cuclarabel",
     "qoco-gpu",
+    "moreau-stacked",
 ]
 
 _PLOT_COLORS = {
@@ -45,10 +46,10 @@ _PLOT_COLORS = {
     "cupiqp-multistage":     "#9467bd",   # not used in this benchmark
     "qpax":                  "gray",
     "qpth":                  "lightgray",
-    "moreau-torch":          "darkgray",
-    "moreau-jax":            "dimgray",
+    "moreau":          "darkgray",
     "cuclarabel":            "orange",   # orange
     "qoco-gpu":              "olivedrab",   # olive
+    "moreau-stacked":  "slategray",
     "piqp-sparse":           "darkred",
     "piqp-dense":            "navy",
 }
@@ -60,10 +61,10 @@ _PLOT_MARKERS = {
     "cupiqp-sparse-stacked": "p",
     "qpax":                  "s",
     "qpth":                  "^",
-    "moreau-torch":          "D",
-    "moreau-jax":            "*",
+    "moreau":          "D",
     "cuclarabel":            "v",
     "qoco-gpu":              "X",
+    "moreau-stacked":  "d",
     "piqp-sparse":           "<",
     "piqp-dense":            ">",
 }
@@ -72,7 +73,8 @@ _PLOT_MARKERS = {
 # "stacked" mega-QP solvers each get a distinct hatch so they read as a group
 # at a glance; the native batched GPU solvers stay unhatched.
 _CPU_SOLVERS = {"piqp-dense", "piqp-sparse"}
-_STACKED_SOLVERS = {"cupiqp-sparse-stacked", "cuclarabel", "qoco-gpu"}
+_STACKED_SOLVERS = {"cupiqp-sparse-stacked", "cuclarabel", "qoco-gpu",
+                    "moreau-stacked"}
 
 # Color of the hatch strokes. In matplotlib a patch's hatch takes the patch's
 # edgecolor, so this doubles as the thin between-bar separator color.
@@ -93,6 +95,7 @@ _DISPLAY_LABELS = {
     "cupiqp-sparse-stacked": "cupiqp-sparse (stacked)",
     "cuclarabel": "cuclarabel (stacked)",
     "qoco-gpu": "qoco-gpu (stacked)",
+    "moreau-stacked": "moreau (stacked)",
 }
 
 

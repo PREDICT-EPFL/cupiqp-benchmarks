@@ -61,7 +61,7 @@ from single_solver_interface import (
 from chain_mass_problem.chain_mass_ocp_problem import ChainMassOCPProblem
 
 ALL_SOLVERS = [
-    OsqpSolver,
+    # OsqpSolver,
     PiqpSparseSolver,
     ClarabelSolver,
     HpipmSolver,

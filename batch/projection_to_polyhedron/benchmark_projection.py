@@ -59,12 +59,13 @@ import scipy.sparse as sp
 import cupy as cp
 import nvtx
 
-from batched_solver_interface import (
+from solver_interface import (
     CupiqpDenseBatchedSolver,
     CupiqpSparseBatchedSolver,
     CupiqpSparseStackedBatchedSolver,
     QpaxBatchedSolver,
-    MoreauTorchBatchedSolver,
+    MoreauBatchedSolver,
+    MoreauStackedBatchedSolver,
     CuClarabelBatchedSolver,
     QocoGpuBatchedSolver,
     PiqpDenseCpuSingleSolver,
@@ -84,21 +85,23 @@ _SOLVER_CLASSES = {
     "cupiqp-sparse":         CupiqpSparseBatchedSolver,
     "cupiqp-sparse-stacked": CupiqpSparseStackedBatchedSolver,
     "qpax":                  QpaxBatchedSolver,
-    "moreau-torch":          MoreauTorchBatchedSolver,
+    "moreau":          MoreauBatchedSolver,
+    "moreau-stacked":  MoreauStackedBatchedSolver,
     "cuclarabel":            CuClarabelBatchedSolver,
     "qoco-gpu":              QocoGpuBatchedSolver,
     "piqp-dense":            PiqpDenseCpuSingleSolver,
     "piqp-sparse":           PiqpSparseCpuSingleSolver,
 }
 
-# Default solver set. qoco-gpu and moreau-torch are intentionally NOT here:
-# both are built against cuDSS 0.7.x, but this env pins cuDSS 0.8 (required by
-# cuPIQP via nvmath). Loading qoco on 0.8 aborts the whole process with an
-# uncatchable cuDSS error; moreau fails at setup ("cudssConfigSet UBATCH_INDEX
-# ... status 3") because 0.8 dropped that config enum. Both therefore run in a
-# SEPARATE conda env ("qoco") that has cuDSS 0.7; invoke them explicitly there
-# with --solvers qoco-gpu moreau-torch. They stay registered in _SOLVER_CLASSES
-# above so that explicit invocation still works.
+# Default solver set. qoco-gpu, moreau, and moreau-stacked are
+# intentionally NOT here: they are built against cuDSS 0.7.x, but this env
+# pins cuDSS 0.8 (required by cuPIQP via nvmath). Loading qoco on 0.8 aborts
+# the whole process with an uncatchable cuDSS error; moreau fails at setup
+# ("cudssConfigSet UBATCH_INDEX ... status 3") because 0.8 dropped that config
+# enum. They therefore run in a SEPARATE conda env ("qoco") that has cuDSS
+# 0.7; invoke them explicitly there with
+# --solvers qoco-gpu moreau moreau-stacked. They stay registered
+# in _SOLVER_CLASSES above so that explicit invocation still works.
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
@@ -113,9 +116,11 @@ SOLVER_NAMES = [
 # dense view (``SparseBatchedQPDataHost.to_dense()``) of the same data.
 # cuclarabel and qoco-gpu normalize their input back to sparse internally
 # (``_piqp_native_data``), so routing them through a dense view would waste a
-# multi-GB round-trip -- they belong in the sparse set.
+# multi-GB round-trip -- they belong in the sparse set. moreau-stacked
+# builds its block-diagonal mega-QP from the shared-pattern CSR blocks and
+# REQUIRES sparse input.
 SPARSE_SOLVERS = {"cupiqp-sparse", "cupiqp-sparse-stacked", "piqp-sparse",
-                  "cuclarabel", "qoco-gpu"}
+                  "cuclarabel", "qoco-gpu", "moreau-stacked"}
 
 # Width for aligning the "[solver-name]" prefix in per-run log lines.
 _NAME_WIDTH = max(len(s) for s in _SOLVER_CLASSES)

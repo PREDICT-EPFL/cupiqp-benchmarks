@@ -300,6 +300,14 @@ def batched_kkt_residuals(
     scale_terms.append(_binf(Gtz))
     dual_residual = _binf(grad) / (1.0 + np.maximum.reduce(scale_terms))
 
+    # Multiplier-sign violation: the stacked inequality multipliers must be
+    # nonnegative (PIQP-native contract), and stationarity alone can still
+    # look good with a negative multiplier. Fold the worst violation into the
+    # dual residual so dual feasibility is actually enforced, as documented.
+    if zbar.shape[1]:
+        sign_violation = _binf(np.minimum(zbar, 0.0)) / (1.0 + _binf(zbar))
+        dual_residual = np.maximum(dual_residual, sign_violation)
+
     # Complementarity  ||s .* z|| / (1 + ||s|| ||z||)  over the stacked cone.
     complementarity_residual = _binf(sbar * zbar) / (1.0 + _binf(sbar) * _binf(zbar))
 

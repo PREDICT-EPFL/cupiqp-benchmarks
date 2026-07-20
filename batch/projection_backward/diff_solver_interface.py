@@ -1,7 +1,7 @@
 """
 Differentiable batched QP solver interface for the backward (gradient) benchmark.
 
-Companion to ``batch/batched_solver_interface.py`` (which only times the
+Companion to ``batch/solver_interface`` (which only times the
 forward solve). Here every solver additionally computes a reverse-mode
 gradient of the primal solution with respect to the linear cost ``c``:
 
@@ -65,7 +65,7 @@ if _batched_dir not in sys.path:
 
 from typedef import DenseBatchedQPDataHost  # noqa: E402
 from utils import ensure_jax_float64  # noqa: E402
-from batched_solver_interface import (  # noqa: E402
+from solver_interface import (  # noqa: E402
     _CUPIQP_AVAILABLE,
     _QPAX_AVAILABLE,
     SOLVER_COLORS,

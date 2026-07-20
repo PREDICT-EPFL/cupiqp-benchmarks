@@ -90,6 +90,8 @@ def piqp_worker(conn, chunk_problems, settings):
             solver = Solver()
             solver.settings.verbose = False
             solver.settings.eps_abs = settings["eps_abs"]
+            if "eps_rel" in settings:
+                solver.settings.eps_rel = settings["eps_rel"]
             solver.settings.max_iter = settings["max_iter"]
             p0 = chunk_problems[0]
             solver.setup(P=p0["P"], c=p0["c"], A=p0["A"], b=p0["b"],

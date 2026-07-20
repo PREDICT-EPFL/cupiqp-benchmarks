@@ -77,6 +77,9 @@ class UniformBatchedCsrMatrixHost:
         return csr.tocsc()
 
     def to_cupiqp_sparse_format(self):
+        # Values are deliberately forced to float64: the sparse cuPIQP
+        # benchmarks always run in double precision, independent of the
+        # wrapper-level ``dtype`` option (which only the dense path honors).
         import cupy as cp
         from cupiqp import UniformBatchedCsrMatrix
         return UniformBatchedCsrMatrix(
@@ -125,8 +128,10 @@ class DenseBatchedQPDataHost:
         return self.G.shape[1] if self.G is not None else 0
 
     def to_sparse(self) -> "SparseBatchedQPDataHost":
-        """Build a ``SparseBatchedQPData`` view: master CSR pattern from
-        problem 0, per-batch values gathered by direct dense indexing."""
+        """Build a ``SparseBatchedQPData`` view: the master CSR pattern is
+        the UNION of every batch member's nonzero pattern (see
+        ``_extract_sparse_batch``), per-batch values gathered by direct dense
+        indexing."""
         return SparseBatchedQPDataHost(
             P=self._extract_sparse_batch(self.P),
             c=self.c,

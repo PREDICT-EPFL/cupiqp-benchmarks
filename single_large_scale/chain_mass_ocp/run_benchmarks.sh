@@ -22,7 +22,7 @@ PYTHON="${PYTHON:-python}"
 
 # ----- edit these to define the sweep -----
 MASSES=(10 20)
-HORIZONS=(16 32 64 128 256 512 1024 2048)
+HORIZONS=(32 64 128 256 512 1024 2048 4096)
 # -------------------------------------------
 
 # Detect --no-plot among the forwarded args so we can skip the plot step

@@ -23,18 +23,19 @@ import numpy as np
 # Left-to-right / legend order: the batched GPU solvers first
 # (cupiqp-dense, cupiqp-sparse, qpax), then the CPU baselines
 # (piqp-dense, piqp-sparse), and finally the block-diagonal "stacked" mega-QP
-# solvers (cupiqp-sparse-stacked, cuclarabel, qoco-gpu).
+# solvers (cupiqp-sparse-stacked, cuclarabel, qoco-gpu, moreau-stacked).
 SOLVER_NAMES = [
     "cupiqp-dense",
     "cupiqp-sparse",
     "qpax",
-    "moreau-torch",
+    "moreau",
     # "qpth",  # retained in style tables for historical results
     "piqp-dense",
     "piqp-sparse",
     "cupiqp-sparse-stacked",
     "cuclarabel",
     "qoco-gpu",
+    "moreau-stacked",
 ]
 
 # _PLOT_COLORS = {
@@ -43,8 +44,7 @@ SOLVER_NAMES = [
 #     "cupiqp-multistage": "#9467bd",   # not used in this benchmark
 #     "qpax":              "#ff7f0e",
 #     "qpth":              "#2ca02c",
-#     "moreau-torch":      "#9467bd",
-#     "moreau-jax":        "#8c564b",
+#     "moreau":      "#9467bd",
 # }
 
 _PLOT_COLORS = {
@@ -54,11 +54,11 @@ _PLOT_COLORS = {
     "cupiqp-multistage":     "#9467bd",   # not used in this benchmark
     "qpax":              "chocolate",
     "qpth":              "olive",
-    "moreau-torch":      "steelblue",
-    "moreau-jax":        "dimgray",
+    "moreau":      "steelblue",
     # Block-diagonal mega-QP baselines (match the single-scale plot palette).
     "cuclarabel":        "#ff7f0e",   # orange
     "qoco-gpu":          "#bcbd22",   # olive
+    "moreau-stacked": "slategray",
     # PIQP shares cuPIQP's dense=blue / sparse=red convention, but lighter
     # shades so it stays visually distinct from the cuPIQP bars.
     "piqp-sparse":       "#fb6a4a",   # lighter red (cf. cuPIQP-sparse #d62728)
@@ -74,10 +74,10 @@ _PLOT_MARKERS = {
     "cupiqp-sparse-stacked": "p",
     "qpax":          "s",
     "qpth":          "^",
-    "moreau-torch":  "D",
-    "moreau-jax":    "*",
+    "moreau":  "D",
     "cuclarabel":    "v",
     "qoco-gpu":      "<",
+    "moreau-stacked": "d",
     "piqp-sparse":   "X",
     "piqp-dense":    "x",
 }
@@ -87,7 +87,8 @@ _PLOT_MARKERS = {
 # distinct line style so the three groups read at a glance; individual solvers
 # within a group stay distinguishable by their per-solver marker and color.
 _CPU_SOLVERS = {"piqp-dense", "piqp-sparse"}
-_STACKED_SOLVERS = {"cupiqp-sparse-stacked", "cuclarabel", "qoco-gpu"}
+_STACKED_SOLVERS = {"cupiqp-sparse-stacked", "cuclarabel", "qoco-gpu",
+                    "moreau-stacked"}
 
 # Line style + marker per category: native batched (solid, circle), CPU
 # (dashed, square), stacked mega-QP (dash-dot, triangle). Every solver in a
@@ -128,6 +129,7 @@ _DISPLAY_LABELS = {
     "cupiqp-sparse-stacked": "cupiqp-sparse (stacked)",
     "cuclarabel": "cuclarabel (stacked)",
     "qoco-gpu": "qoco-gpu (stacked)",
+    "moreau-stacked": "moreau (stacked)",
 }
 
 
