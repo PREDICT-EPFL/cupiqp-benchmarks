@@ -1,20 +1,29 @@
 """
 Plot the JSON output of ``benchmark_projection.py``.
 
-Reads a JSON file written by the benchmark and emits two PDFs alongside it:
+Reads a JSON file written by the benchmark and emits ONE PDF alongside it:
 
-    <json_stem>_max_iter.pdf                 IPM iteration count vs batch size
     <json_stem>_solve_time_throughput.pdf    solve time + throughput, shared legend
 
+With ``--no-stacked`` the block-diagonal "stacked" mega-QP reference solvers
+are left out entirely and the figure is written to
+
+    <json_stem>_solve_time_throughput_no_stacked.pdf
+
+so both variants can coexist next to the JSON.
+
 Usage:
-    python plot_results.py results/benchmark_projection.json
-    python plot_results.py results/cfg01_n5_l25_B16-2048.json --no-show
+    python plot_results_lineplot.py results/benchmark_projection.json
+    python plot_results_lineplot.py results/cfg01_n5_l25_B16-2048.json --no-show
+    python plot_results_lineplot.py results/cfg01_n5_l25_B16-2048.json --no-stacked
 """
 import argparse
 import json
 from pathlib import Path
 
 import numpy as np
+
+from solver_colors import solver_label as _label_for
 
 
 # Canonical solver order for left-to-right bar arrangement. Kept in sync
@@ -29,6 +38,8 @@ SOLVER_NAMES = [
     "cupiqp-sparse",
     "qpax",
     "moreau",
+    "moreau-cudss",
+    "moreau-qdldl",
     # "qpth",  # retained in style tables for historical results
     "piqp-dense",
     "piqp-sparse",
@@ -55,6 +66,8 @@ _PLOT_COLORS = {
     "qpax":              "chocolate",
     "qpth":              "olive",
     "moreau":      "steelblue",
+    "moreau-cudss": "steelblue",
+    "moreau-qdldl": "#000000",
     # Block-diagonal mega-QP baselines (match the single-scale plot palette).
     "cuclarabel":        "#ff7f0e",   # orange
     "qoco-gpu":          "#bcbd22",   # olive
@@ -75,6 +88,8 @@ _PLOT_MARKERS = {
     "qpax":          "s",
     "qpth":          "^",
     "moreau":  "D",
+    "moreau-cudss": "D",
+    "moreau-qdldl": "d",
     "cuclarabel":    "v",
     "qoco-gpu":      "<",
     "moreau-stacked": "d",
@@ -86,7 +101,7 @@ _PLOT_MARKERS = {
 # baselines, and the block-diagonal "stacked" mega-QP solvers each get a
 # distinct line style so the three groups read at a glance; individual solvers
 # within a group stay distinguishable by their per-solver marker and color.
-_CPU_SOLVERS = {"piqp-dense", "piqp-sparse"}
+_CPU_SOLVERS = {"piqp-dense", "piqp-sparse", "moreau-qdldl"}
 _STACKED_SOLVERS = {"cupiqp-sparse-stacked", "cuclarabel", "qoco-gpu",
                     "moreau-stacked"}
 
@@ -94,6 +109,22 @@ _STACKED_SOLVERS = {"cupiqp-sparse-stacked", "cuclarabel", "qoco-gpu",
 # (dashed, square), stacked mega-QP (dash-dot, triangle). Every solver in a
 # group shares its group's line style and marker; individual solvers within a
 # group stay distinguishable by color.
+# Solvers present in the JSON but NOT drawn: qoco-gpu behaves like
+# cuclarabel (both stacked mega-QP conic solvers) and piqp-dense adds
+# nothing over piqp-sparse; both only clutter the figures.
+_HIDDEN_SOLVERS = {"qoco-gpu", "piqp-dense"}
+
+# Line-width hierarchy: the cuPIQP headline solvers keep the full width,
+# every other solver is thinner, and the stacked reference curves (gray,
+# dashed) are thinnest -- so visual weight ranks cuPIQP > others > stacked.
+def _linewidth_for(name: str) -> float:
+    if name in ("cupiqp-dense", "cupiqp-sparse"):
+        return 1.6
+    if _category_for(name) == "stacked":
+        return 1.0
+    return 1.2
+
+
 _LINESTYLES = {
     "native": "-",
     "cpu": "-.",
@@ -115,37 +146,49 @@ def _category_for(name: str) -> str:
 
 
 def _linestyle_for(name: str) -> str:
-    """Line style for a solver's series, chosen by its category."""
-    return _LINESTYLES[_category_for(name)]
+    """Line style for a solver's series: per-name override for the dotted
+    GPU pair, otherwise chosen by its category."""
+    return _LINESTYLE_OVERRIDES.get(name, _LINESTYLES[_category_for(name)])
+
+
+# The cuPIQP pair shares ONE marker: they are told apart by color alone
+# (dense tab-blue, sparse red), which keeps the headline family visually
+# compact.
+_MARKER_OVERRIDES = {
+    "cupiqp-dense": "o",
+    "cupiqp-sparse": "o",
+}
+
+# No per-name line-style overrides: every native batched GPU solver (cuPIQP
+# family, qpax, moreau-cudss) draws with its category's solid line; stacked
+# stays dashed and CPU dash-dot. Solvers are told apart by color and marker.
+_LINESTYLE_OVERRIDES = {}
 
 
 def _marker_for(name: str) -> str:
-    """Marker for a solver's series, chosen by its category."""
-    return _MARKERS[_category_for(name)]
+    """Marker for a solver's series: per-name override for the cuPIQP
+    family, otherwise chosen by its category."""
+    return _MARKER_OVERRIDES.get(name, _MARKERS[_category_for(name)])
 
 
-# Legend text: internal solver key -> reader-facing label.
-_DISPLAY_LABELS = {
-    "cupiqp-sparse-stacked": "cupiqp-sparse (stacked)",
-    "cuclarabel": "cuclarabel (stacked)",
-    "qoco-gpu": "qoco-gpu (stacked)",
-    "moreau-stacked": "moreau (stacked)",
-}
-
-
-def _label_for(name: str) -> str:
-    return _DISPLAY_LABELS.get(name, name)
+# Legend text comes from solver_colors.solver_label (imported above as
+# _label_for): shared across every figure of this benchmark, solver names
+# set in \textsc small caps.
 
 
 def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
-                 show: bool = True):
-    """Render four figures next to ``out_dir``.
+                 show: bool = True, legend: bool = True,
+                 exclude_stacked: bool = False):
+    """Render ONE figure next to ``out_dir``:
 
-    1. ``{prefix}_solve_time_lineplot.pdf`` -- solve time vs batch size.
-    2. ``{prefix}_max_iter.pdf`` -- IPM iteration count vs batch size.
-    3. ``{prefix}_throughput.pdf`` -- log-log throughput vs batch size.
-    4. ``{prefix}_solve_time_throughput.pdf`` -- solve time (left) and
-       throughput (right) side by side, sharing one legend.
+    ``{prefix}_solve_time_throughput.pdf`` -- solve time (left, log y) and
+    throughput (right, log y) side by side, sharing one legend above the
+    panels. With ``exclude_stacked=True`` the stacked mega-QP reference
+    solvers are dropped and the file gets a ``_no_stacked`` suffix instead.
+
+    Iteration counts are NOT drawn here anymore: the per-config
+    ``<tag>_iteration_panels.pdf`` (plot_iteration_panels.py) covers them
+    with distributions and the native-vs-stacked comparison.
 
     Each solver is drawn as a marker+line series. The line style and marker
     encode the solver category (native batched GPU, CPU, or stacked mega-QP) so
@@ -159,12 +202,15 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         "text.usetex": True,
         "font.family": "serif",
         "font.serif": ["Computer Modern Roman"],
-        "font.size": 16,
-        "axes.labelsize": 16,
-        "axes.titlesize": 16,
-        "legend.fontsize": 14,
-        "xtick.labelsize": 16,
-        "ytick.labelsize": 16,
+        # Journal-size fonts: the figure fills the full line width of a
+        # one-column paper, so labels/ticks/legend match the panel figures
+        # (19/17/16pt).
+        "font.size": 19,
+        "axes.labelsize": 19,
+        "axes.titlesize": 19,
+        "legend.fontsize": 17,
+        "xtick.labelsize": 18,
+        "ytick.labelsize": 18,
     })
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -177,19 +223,49 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     active_solvers = [
         name for name in _ordered_keys
         if name in results
+        and name not in _HIDDEN_SOLVERS
+        and not (exclude_stacked and _category_for(name) == "stacked")
         and not np.all(np.isnan(np.array(results[name]["solve_median"])))
     ]
     n_groups = len(batch_sizes)
 
     # Assign colors straight from matplotlib's default cycle, in plot order,
     # over only the solvers actually plotted -- a solver that is not plotted
-    # consumes no color slot. Matches plot_results.py so the two share a
+    # consumes no color slot. Matches plot_results_barplot.py so the two share a
     # color profile.
-    _default_cycle = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    _default_cycle = list(plt.rcParams["axes.prop_cycle"].by_key()["color"])
+    # >10 active solvers would wrap the 10-color cycle onto cupiqp-dense's
+    # blue; extend with distinct extras (same list as plot_results_barplot.py and the
+    # iteration figures, so all figures share one color profile).
+    _default_cycle += ["#8c6d31", "#393b79", "#637939", "#843c39"]
     _color_map = {
         name: _default_cycle[i % len(_default_cycle)]
         for i, name in enumerate(active_solvers)
     }
+    # Same explicit overrides as the other plotters.
+    # Semantic color groups (consistent across every figure):
+    #   highlights-> the cuPIQP family: sparse red, dense tab-blue -- two
+    #                distinct colors, same marker, told apart by hue
+    #   greens    -> non-cuPIQP GPU solvers (qpax bright, moreau-cudss
+    #                dark), drawn DOTTED so they never read as cuPIQP
+    #   blues     -> single-core CPU solvers (moreau-qdldl muted gray-blue
+    #                so it recedes, piqp-sparse light steel)
+    #   grays     -> stacked reference formulations (dark -> light)
+    _color_map.update({k: v for k, v in {
+        "cupiqp-dense":   "#1f77b4",
+        "cupiqp-sparse":  "#e31a1c",
+        "qpax":           "#4daf4a",
+        "moreau-cudss":   "#1b7837",
+        "moreau-qdldl":   "#7d99b8",
+        "piqp-sparse":    "#6baed6",
+    }.items() if k in _color_map})
+    # Stacked-formulation solvers recede into grays (dark -> light).
+    _color_map.update({k: v for k, v in {
+        "cupiqp-sparse-stacked": "#3b3b3b",
+        "cuclarabel":            "#6e6e6e",
+        "qoco-gpu":              "#9c9c9c",
+        "moreau-stacked":        "#a8a8a8",
+    }.items() if k in _color_map})
 
     def _apply_batch_xaxis(ax):
         # Log x-axis with one major tick per benchmarked batch size and no
@@ -212,18 +288,18 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     _err_kw = dict(capsize=2, elinewidth=0.8, ecolor="#444444")
 
     def _inside_legend(ax):
-        # Two-row legend in the top-left corner, inside the axes, with an
-        # opaque white background -- matches plot_results.py. Extra y-headroom
+        # Three-row legend in the top-left corner, inside the axes, with an
+        # opaque white background -- matches plot_results_barplot.py. Extra y-headroom
         # keeps it clear of the tallest series (a large factor on the log axes,
         # a smaller one on the linear iter axis).
         _lo, _hi = ax.get_ylim()
-        ax.set_ylim(_lo, _hi * (8.0 if ax.get_yscale() == "log" else 1.8))
-        _ncol = max(1, (len(active_solvers) + 1) // 2)
+        ax.set_ylim(_lo, _hi * (14.0 if ax.get_yscale() == "log" else 2.1))
+        _ncol = max(1, (len(active_solvers) + 2) // 3)
         _leg = ax.legend(
             loc="upper left",
             ncol=_ncol,
             frameon=True,
-            fontsize=14,
+            fontsize=16,
             columnspacing=1.0,
             handletextpad=0.4,
             borderaxespad=0.3,
@@ -252,7 +328,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
                 linestyle=_linestyle_for(name),
                 label=_label_for(name),
                 **_err_kw,
-                **_lkw,
+                **{**_lkw, "linewidth": _linewidth_for(name)},
             )
         _apply_batch_xaxis(ax)
         ax.set_xlabel(r"Batch size $B$")
@@ -282,7 +358,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
                 linestyle=_linestyle_for(name),
                 label=_label_for(name),
                 **_err_kw,
-                **_lkw,
+                **{**_lkw, "linewidth": _linewidth_for(name)},
             )
         _apply_batch_xaxis(ax)
         ax.set_xlabel(r"Batch size $B$")
@@ -294,69 +370,42 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         ax.spines["right"].set_visible(False)
         ax.spines["top"].set_visible(False)
 
-    # ---- Figure 1: max IPM iteration count ---------------------------
-    # Single linear y-axis (no break). Solvers that don't expose per-problem
-    # iter info (e.g. qpth) report n_iter_max == -1 across all batch sizes and
-    # simply produce no line here (they still appear in the solve-time legend).
-    fig_it, ax_iter = plt.subplots(figsize=(fig_w, 4.5))
-    for name in active_solvers:
-        iters = np.array(
-            results[name].get("n_iter_max", [-1] * n_groups),
-            dtype=np.float64,
-        )
-        # Replace -1 ("no info") with NaN so matplotlib silently skips that
-        # individual point within the series.
-        iters_plot = np.where(iters >= 0, iters, np.nan)
-        if np.all(np.isnan(iters_plot)):
-            continue                          # solver never exposes iter info
-        ax_iter.plot(
-            batch_sizes, iters_plot,
-            color=_color_map.get(name, "k"),
-            marker=_marker_for(name),
-            linestyle=_linestyle_for(name),
-            label=_label_for(name),
-            **_line_kw,
-        )
-    _apply_batch_xaxis(ax_iter)
-    ax_iter.set_xlabel(r"Batch size $B$")
-    ax_iter.set_ylabel(r"Max iterations")
-    ax_iter.set_ylim(bottom=0)
-    ax_iter.grid(True, axis="both", which="major", alpha=0.5)
-    ax_iter.set_axisbelow(True)
-    ax_iter.spines["right"].set_visible(False)
-    ax_iter.spines["top"].set_visible(False)
-    _inside_legend(ax_iter)
-    fig_it.tight_layout()
-    out_pdf_it = out_dir / f"{prefix}_max_iter.pdf"
-    fig_it.savefig(out_pdf_it, bbox_inches="tight")
-    print(f"Figure saved to {out_pdf_it}")
 
-    # ---- Figure 2: solve time (left) + throughput (right), shared legend --
+    # ---- Combined figure: solve time (left) + throughput (right), shared legend --
     # Two log-y views side by side with one shared legend on top. Panels are
     # kept tight (roughly square) so the pair doesn't sprawl horizontally.
     fig_c, (axL, axR) = plt.subplots(1, 2, figsize=(12, 4.5))
     # Thinner lines + smaller markers here: two panels' worth of series in one
     # figure reads crowded at the standalone linewidth.
-    _combo_kw = dict(linewidth=1.0, markersize=8)
+    _combo_kw = dict(linewidth=1.5, markersize=8)
     _draw_solve_time(axL, **_combo_kw)
     _draw_throughput(axR, **_combo_kw)
     # One legend for both panels: the left panel carries every active solver,
-    # so its handles are authoritative. Two rows, centered above the panels.
-    handles, labels = axL.get_legend_handles_labels()
-    _ncol = max(1, (len(labels) + 1) // 2)
-    # Reserve top space for the shared legend, then anchor it there.
-    fig_c.tight_layout(rect=[0, 0, 1, 0.86])
-    fig_c.legend(
-        handles, labels,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 1.0),
-        ncol=_ncol,
-        frameon=False,
-        fontsize=14,
-        columnspacing=1.4,
-        handletextpad=0.4,
-    )
-    out_pdf_c = out_dir / f"{prefix}_solve_time_throughput.pdf"
+    # so its handles are authoritative. Three rows, centered above the panels
+    # (two rows spanned wider than the panels with 10+ solvers).
+    if legend:
+        handles, labels = axL.get_legend_handles_labels()
+        _ncol = max(1, (len(labels) + 2) // 3)
+        # Reserve top space for the shared legend, then anchor it there.
+        fig_c.tight_layout(rect=[0, 0, 1, 0.78])
+        fig_c.legend(
+            handles, labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 1.0),
+            ncol=_ncol,
+            frameon=False,
+            fontsize=16,
+            columnspacing=1.4,
+            handletextpad=0.4,
+        )
+    else:
+        # SAME layout rect as the legend case: the axes geometry must be
+        # identical across configs so the figures stack with equal plot
+        # proportions in the paper -- bbox_inches="tight" then crops the
+        # empty legend band, so only the band differs between PDFs.
+        fig_c.tight_layout(rect=[0, 0, 1, 0.78])
+    _suffix = "_no_stacked" if exclude_stacked else ""
+    out_pdf_c = out_dir / f"{prefix}_solve_time_throughput{_suffix}.pdf"
     fig_c.savefig(out_pdf_c, bbox_inches="tight")
     print(f"Figure saved to {out_pdf_c}")
 
@@ -374,6 +423,12 @@ if __name__ == "__main__":
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("json_path", type=Path,
                    help="Path to a JSON file written by benchmark_projection.py.")
+    p.add_argument("--no-legend", action="store_true",
+                   help="Draw no legend (e.g. for every config after the "
+                        "first, whose figure carries the legend).")
+    p.add_argument("--no-stacked", action="store_true",
+                   help="Leave the stacked mega-QP reference solvers out and "
+                        "write the figure with a _no_stacked suffix.")
     p.add_argument("--no-show", action="store_true",
                    help="Skip plt.show() (useful for headless / scripted runs).")
     args = p.parse_args()
@@ -384,4 +439,6 @@ if __name__ == "__main__":
         out_dir=args.json_path.parent,
         prefix=args.json_path.stem,
         show=not args.no_show,
+        legend=not args.no_legend,
+        exclude_stacked=args.no_stacked,
     )

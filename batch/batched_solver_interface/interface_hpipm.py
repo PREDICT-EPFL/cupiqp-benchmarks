@@ -1,34 +1,22 @@
+"""HPIPM batched solver interface (CPU optimal-control QP reference).
+
+HPIPM has no batch mode, so the wrapper runs it serially over the batch:
+it allocates the OCP workspace once, then loops over the B problems,
+re-setting the per-element stage costs ``Q, R`` and the stage-0 state
+bounds (the initial state ``x0``) before each solve. It is included as a
+trusted correctness reference, not as a parallel batched competitor;
+expect its time to scale roughly linearly in B.
+
+Unlike the flat-QP wrappers, it is constructed with an ``OcpBatchSpec``
+(the per-stage OCP description from ``typedef``); the flat QP data passed
+to ``benchmark`` is used only for layout metadata.
 """
-HPIPM reference solver for the batched chain-of-mass benchmark.
-
-HPIPM is a CPU optimal-control QP solver. It has no batch mode, so this wrapper
-runs it serially over the batch: it allocates the OCP workspace once, then loops
-over the B problems, re-setting the per-element stage costs ``Q, R`` and the
-stage-0 state bounds (the initial state ``x0``) before each solve. It is included
-as a trusted correctness reference, not as a parallel batched competitor; expect
-its time to scale roughly linearly in B.
-
-The wrapper subclasses the shared :class:`BatchedQPSolver` so it shares the exact
-timing methodology with the GPU solvers, and returns the flat stacked primal
-solution ``z = [x_0; u_0; ...; x_N]``.
-"""
-
-from pathlib import Path
-import sys
 
 import numpy as np
 import nvtx
 
-_batch_dir = str(Path(__file__).resolve().parent.parent)
-if _batch_dir not in sys.path:
-    sys.path.insert(0, _batch_dir)
-_repo_root = str(Path(__file__).resolve().parent.parent.parent)
-if _repo_root not in sys.path:
-    sys.path.insert(0, _repo_root)
-
-from solver_interface import BatchedQPSolver  # noqa: E402
-from typedef import BatchedQPResult  # noqa: E402
-from chain_mass_batched_problem import OcpBatchSpec  # noqa: E402
+from typedef import BatchedQPResult, OcpBatchSpec
+from .base import BatchedQPSolver
 
 try:
     from hpipm_python import (

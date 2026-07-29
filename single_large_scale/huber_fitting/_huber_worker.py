@@ -27,7 +27,15 @@ sys.path.insert(0, parent_dir)
 sys.path.insert(0, current_dir)
 
 from single_solver_interface import SingleQPResult, ALL_SOLVERS
+from kkt import kkt_residuals
 from huber_problem import generate_huber_problem
+
+# Residuals reported for a row that never produced a solution (solver
+# failure or cell timeout), so every row has the same kkt schema.
+_NAN_KKT = dict(r_stat=float('nan'), r_eq=float('nan'), r_ineq=float('nan'),
+                r_box=float('nan'), r_comp=float('nan'),
+                r_dual_sign=float('nan'), r_primal=float('nan'),
+                r_kkt=float('nan'), has_duals=False)
 
 
 def run_one_instance(data, solver_name, args) -> dict:
@@ -50,11 +58,18 @@ def run_one_instance(data, solver_name, args) -> dict:
         solver_name=solver_name, device=cls.device,
     )
 
+    solver = None
     try:
-        solver = cls(tol_abs=args.tol_abs, max_iter=args.max_iter)
+        solver = cls(tol_abs=args.tol_abs, max_iter=args.max_iter,
+                     time_limit=(args.time_limit
+                                 if args.time_limit > 0 else None))
         res: SingleQPResult = solver.benchmark(data, n_repeats=args.n_runs)
         t_mean = float(np.mean(res.solve_times_all))
         t_std = float(np.std(res.solve_times_all))
+        # Independent solution-quality check (untimed). Uses the solver's
+        # own primal-dual point when duals are exposed; otherwise only the
+        # primal-feasibility residuals are populated.
+        kkt = kkt_residuals(data, res.x, res.y, res.lam, res.mu).as_dict()
         return dict(common,
                     finite=True,
                     mean_ms=t_mean, std_ms=t_std,
@@ -62,7 +77,8 @@ def run_one_instance(data, solver_name, args) -> dict:
                     setup_ms=res.setup_time_ms,
                     all_times=res.solve_times_all,
                     iters=res.n_iter, obj=res.obj,
-                    solved=res.solved, status=res.status)
+                    solved=res.solved, status=res.status,
+                    kkt=kkt)
     except Exception as e:
         return dict(common,
                     finite=False,
@@ -70,7 +86,25 @@ def run_one_instance(data, solver_name, args) -> dict:
                     median_ms=float('nan'), setup_ms=float('nan'),
                     all_times=[], iters=-1, obj=float('nan'),
                     solved=False,
-                    status=f'FAILED: {type(e).__name__}: {e}')
+                    status=f'FAILED: {type(e).__name__}: {e}',
+                    kkt=dict(_NAN_KKT))
+    finally:
+        # Free GPU memory between cells: solver-specific teardown first
+        # (cuClarabel strands memory in Julia globals that only it can
+        # release), then return this process's CuPy pool blocks to the
+        # driver so the next (larger) cell starts from a clean device.
+        if solver is not None:
+            try:
+                solver.teardown()
+            except Exception:
+                pass
+        if 'cupy' in sys.modules:
+            try:
+                import cupy as _cp
+                _cp.get_default_memory_pool().free_all_blocks()
+                _cp.get_default_pinned_memory_pool().free_all_blocks()
+            except Exception:
+                pass
 
 
 def main():
@@ -92,10 +126,15 @@ def main():
     parser.add_argument('--n_runs', type=int, default=5)
     parser.add_argument('--max_iter', type=int, default=200)
     parser.add_argument('--tol_abs', type=float, default=1e-6)
+    parser.add_argument('--time_limit', type=float, default=200.0,
+                        help='Per-SOLVE wall-clock cap in seconds; a '
+                             'cell whose solve exceeds it is recorded '
+                             'as FAILED (time limit). Pass 0 to '
+                             'disable.')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--density', type=float, default=0.125)
     parser.add_argument('--outlier_frac', type=float, default=0.05)
-    parser.add_argument('--cell_timeout', type=float, default=150.0,
+    parser.add_argument('--cell_timeout', type=float, default=1500.0,
                         help='Per-cell wall-clock budget in seconds. A cell '
                              'that exceeds this is recorded as '
                              'FAILED (TIMEOUT) and the sweep continues.')
@@ -111,26 +150,53 @@ def main():
     class _CellTimeout(Exception):
         pass
 
+    # The handler raises only while "armed". Disarming flips the flag BEFORE
+    # clearing the timer, so a tick that is already mid-delivery when a cell
+    # finishes goes inert instead of raising inside cleanup code and killing
+    # the whole worker.
+    _tmo = {'armed': False}
+
     def _alarm_handler(signum, frame):
         # signum / frame are required by the signal handler signature but
         # unused; del them so linters don't flag them as dead parameters.
         del signum, frame
-        raise _CellTimeout
+        if _tmo['armed']:
+            raise _CellTimeout
+
+    def _disarm():
+        _tmo['armed'] = False
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
     signal.signal(signal.SIGALRM, _alarm_handler)
     for m, n, ratio in cells:
         # Huber-specific metadata; run_one_instance stays problem-agnostic, so
         # m / n / ratio are attached here rather than inside it.
         meta = dict(m=m, n=n, m_n_ratio=ratio)
-        signal.alarm(int(args.cell_timeout))
+        # Repeating timer, NOT a one-shot alarm: the raise from the signal
+        # handler can land inside a solver's own try/except (e.g. cuPIQP
+        # wraps its per-iteration factorization call and treats the injected
+        # exception as a factorization failure, recovers, and keeps going),
+        # which would silently eat a single alarm. Re-firing every 5 s keeps
+        # raising until one escapes into harness code and aborts the cell.
+        row = None
+        _tmo['armed'] = True
+        signal.setitimer(signal.ITIMER_REAL, args.cell_timeout, 5.0)
         try:
-            data = generate_huber_problem(
-                m=m, n=n, seed=args.seed,
-                density=args.density,
-                outlier_frac=args.outlier_frac,
-            )
-            row = run_one_instance(data, args.solver, args)
+            try:
+                data = generate_huber_problem(
+                    m=m, n=n, seed=args.seed,
+                    density=args.density,
+                    outlier_frac=args.outlier_frac,
+                )
+                row = run_one_instance(data, args.solver, args)
+            finally:
+                _disarm()
         except _CellTimeout:
+            # A tick escaped between the cell body and the disarm; treat it
+            # exactly like an in-cell timeout.
+            _disarm()
+            row = None
+        if row is None:
             device = ({c().name: c.device for c in ALL_SOLVERS}
                       .get(args.solver, '?'))
             row = dict(N=n + 3 * m,
@@ -141,9 +207,8 @@ def main():
                        all_times=[], iters=-1, obj=float('nan'),
                        solved=False,
                        status=f'FAILED: cell timeout '
-                              f'({args.cell_timeout:.0f}s)')
-        finally:
-            signal.alarm(0)
+                              f'({args.cell_timeout:.0f}s)',
+                       kkt=dict(_NAN_KKT))
         accumulated.append({**meta, **row})
         # Rewrite after every cell so the parent can salvage partial results
         # if this process is killed or times out mid-sweep.

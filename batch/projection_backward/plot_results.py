@@ -13,7 +13,11 @@ apart by hatching (exact plain, smoothed hatched):
      and the backward share reads off the translucent cap. qpax is NOT split
      (its smoothing runs inside the custom-VJP forward rule, so the forward /
      backward split is not comparable to cuPIQP's); it is drawn as a single
-     solid bar of the total time.
+     solid bar of the total time. moreau's backward segment is a FULL DATA
+     backward (its API computes dP/dq/dA/db with no dq-only path; the
+     benchmark keeps dq) -- more work than cuPIQP's grad_c-only adjoint, so
+     the moreau backward share must not be read as a like-for-like grad_c
+     comparison.
   2. ``{prefix}_grad_iter.pdf`` -- two panels sharing the batch-size x axis.
      Top: the grad_c relative Frobenius error vs the cuPIQP-dense reference
      sharing each solver's relaxation -- exact vs cupiqp-dense, smoothed vs
@@ -42,11 +46,12 @@ import numpy as np
 
 
 # Exact/smoothed variants are paired per backend: dense (exact, smoothed),
-# sparse (exact, smoothed), qpax (exact, smoothed). The grouped bars follow this
-# order so each backend's pair sits together.
+# sparse (exact, smoothed), qpax (exact, smoothed), moreau (exact, smoothed).
+# The grouped bars follow this order so each backend's pair sits together.
 SOLVER_NAMES = ["cupiqp-dense", "cupiqp-dense-smooth",
                 "cupiqp-sparse", "cupiqp-sparse-smooth",
-                "qpax", "qpax-smooth"]
+                "qpax", "qpax-smooth",
+                "moreau", "moreau-smooth"]
 
 # Colour encodes the backend: a solver and its gradient-smoothing variant share
 # ONE colour, and are told apart by hatching instead (see ``_solver_hatch``).
@@ -57,6 +62,8 @@ _PLOT_COLORS = {
     "cupiqp-sparse-smooth": "#ff7f0e",
     "qpax":                 "#2ca02c",   # tab:green
     "qpax-smooth":          "#2ca02c",
+    "moreau":               "#d62728",   # tab:red
+    "moreau-smooth":        "#d62728",
 }
 _PLOT_MARKERS = {
     "cupiqp-dense":         "o",
@@ -65,6 +72,8 @@ _PLOT_MARKERS = {
     "cupiqp-sparse-smooth": "X",
     "qpax":                 "s",
     "qpax-smooth":          "*",
+    "moreau":               "v",
+    "moreau-smooth":        "^",
 }
 _ALPHA = 1.0
 
@@ -87,16 +96,19 @@ _BACKEND_COLORS = {
     "cupiqp-dense":  "#1f77b4",   # blue
     "cupiqp-sparse": "#ff7f0e",   # orange
     "qpax":          "#2ca02c",   # green
+    "moreau":        "#d62728",   # red
 }
 _BACKEND_MARKERS = {
     "cupiqp-dense":  "o",
     "cupiqp-sparse": "s",
     "qpax":          "^",
+    "moreau":        "v",
 }
 _BACKEND_LABELS = {
     "cupiqp-dense":  "cuPIQP-dense",
     "cupiqp-sparse": "cuPIQP-sparse",
     "qpax":          "qpax",
+    "moreau":        "moreau",
 }
 
 

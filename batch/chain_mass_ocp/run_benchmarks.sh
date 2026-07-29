@@ -12,10 +12,12 @@
 #
 # qoco-gpu and moreau cannot run in this env (cuDSS 0.8, needed by
 # cuPIQP); both are built against cuDSS 0.7. So per config, right after the
-# main sweep, they run in the "$QOCO_ENV" conda env (cuDSS 0.7) and write
+# main sweep, they run in the "$CUDSS07_ENV" conda env (cuDSS 0.7) and write
 # DIRECTLY into that config's <tag>.json via --merge, BEFORE the plots are
-# drawn -- so every figure includes the complete solver set. Set RUN_QOCO=0
-# to skip them.
+# drawn -- so every figure includes the complete solver set. moreau uses its
+# NATIVE batched interface with both KKT backends: moreau-cudss (GPU) and
+# moreau-qdldl (CPU, pinned to ONE core -- same single-threaded protocol as
+# the projection benchmark). Set RUN_CUDSS07=0 to skip them.
 #
 # Override knobs via environment, e.g.:
 #   N_REPEATS=5 ./run_benchmarks.sh
@@ -43,39 +45,39 @@ SOLVERS="${SOLVERS:-cupiqp-ocp cupiqp-sparse cuclarabel hpipm}"
 # qoco-gpu and moreau run in a SEPARATE conda env: both are built against
 # cuDSS 0.7.x, but this env pins cuDSS 0.8 for cuPIQP (via nvmath) and the two
 # cuDSS majors share a soname, so they cannot coexist in one process. Per
-# config we run them in "$QOCO_ENV" (which must provide qoco / moreau + cuDSS
-# 0.7) and merge their results into that config's <tag>.json. Set RUN_QOCO=0
+# config we run them in "$CUDSS07_ENV" (which must provide qoco / moreau + cuDSS
+# 0.7) and merge their results into that config's <tag>.json. Set RUN_CUDSS07=0
 # to skip this entirely.
-QOCO_ENV="${QOCO_ENV:-qoco}"
-RUN_QOCO="${RUN_QOCO:-1}"
+CUDSS07_ENV="${CUDSS07_ENV:-cupiqp-benchmark-2}"
+RUN_CUDSS07="${RUN_CUDSS07:-1}"
 CONDA_BASE="$(conda info --base 2>/dev/null || echo "$HOME/miniforge3")"
 
-# Run "python <args>" inside the qoco env with a CLEAN loader path. Clearing
+# Run "python <args>" inside the cuDSS-0.7 env with a CLEAN loader path. Clearing
 # LD_LIBRARY_PATH stops this (cupiqp) env's cuDSS 0.8 from leaking in and
-# shadowing the qoco env's cuDSS 0.7; the qoco env's own activation scripts
+# shadowing the cuDSS-0.7 env's cuDSS 0.7; that env's own activation scripts
 # re-establish its library path.
-qoco_python() {
+cudss07_python() {
     LD_LIBRARY_PATH="" bash -c \
-        "source '$CONDA_BASE/etc/profile.d/conda.sh'; conda activate '$QOCO_ENV'; exec python \"\$@\"" _ "$@"
+        "source '$CONDA_BASE/etc/profile.d/conda.sh'; conda activate '$CUDSS07_ENV'; exec python \"\$@\"" _ "$@"
 }
 
 mkdir -p "$DATASET_DIR"
 
-# Which cuDSS-0.7 solvers are actually runnable in the qoco env (qoco-gpu,
+# Which cuDSS-0.7 solvers are actually runnable in the cuDSS-0.7 env (qoco-gpu,
 # moreau -- whichever are importable there). Detected once, used per
 # config right after the main sweep.
 CUDSS07_SOLVERS=()
-if [[ "$RUN_QOCO" -eq 1 ]]; then
-    if qoco_python -c "import qoco" >/dev/null 2>&1; then
+if [[ "$RUN_CUDSS07" -eq 1 ]]; then
+    if cudss07_python -c "import qoco" >/dev/null 2>&1; then
         CUDSS07_SOLVERS+=("qoco-gpu")
     fi
-    if qoco_python -c "import moreau, torch" >/dev/null 2>&1; then
-        CUDSS07_SOLVERS+=("moreau")
+    if cudss07_python -c "import moreau, torch" >/dev/null 2>&1; then
+        CUDSS07_SOLVERS+=("moreau-cudss" "moreau-qdldl")
     fi
     if [[ ${#CUDSS07_SOLVERS[@]} -eq 0 ]]; then
-        echo "conda env '$QOCO_ENV' has neither qoco nor moreau importable; the"
+        echo "conda env '$CUDSS07_ENV' has neither qoco nor moreau importable; the"
         echo "cuDSS-0.7 solvers will be skipped. (Set the env up with cuDSS 0.7 +"
-        echo "qoco / moreau, or pass RUN_QOCO=0 to silence this note.)"
+        echo "qoco / moreau, or pass RUN_CUDSS07=0 to silence this note.)"
     fi
 fi
 
@@ -125,14 +127,14 @@ for cfg in "${CONFIGS[@]}"; do
             --save "$out_json"
 
         # cuDSS-0.7 solvers (qoco-gpu, moreau) for THIS config, right
-        # after the main sweep: they run in the "$QOCO_ENV" conda env and write
+        # after the main sweep: they run in the "$CUDSS07_ENV" conda env and write
         # DIRECTLY into the existing main JSON (--merge folds them in, leaving
         # every other solver intact -- no temporary side file), so the plot
         # below sees the complete solver set.
         if [[ ${#CUDSS07_SOLVERS[@]} -gt 0 && -f "$out_json" ]]; then
             echo
-            echo "  Running cuDSS-0.7 solvers (${CUDSS07_SOLVERS[*]}) in conda env '$QOCO_ENV' ..."
-            qoco_python benchmark_chain_mass_batched.py \
+            echo "  Running cuDSS-0.7 solvers (${CUDSS07_SOLVERS[*]}) in conda env '$CUDSS07_ENV' ..."
+            cudss07_python benchmark_chain_mass_batched.py \
                 --data-file "$dataset" \
                 --batch-sizes ${B_ARR[@]} \
                 --solvers "${CUDSS07_SOLVERS[@]}" \
@@ -146,8 +148,11 @@ for cfg in "${CONFIGS[@]}"; do
     # Plot at the end of each config (figures saved as PDF next to the JSON):
     # the per-config solve-time/throughput panels and the speedup-over-HPIPM
     # figure for this config, so a figure is available as soon as the config is
-    # done rather than only after the whole sweep.
-    $PYTHON plot_results.py "$out_json" --no-show
+    # done rather than only after the whole sweep. Legends land on the first
+    # config only; the later figures share them (paper-stacking layout).
+    leg_flag=""
+    [[ "$cfg_id" -gt 1 ]] && leg_flag="--no-legend"
+    $PYTHON plot_results.py "$out_json" --no-show $leg_flag
 done
 
 echo "All configs done. Results and figures are under ${RESULTS_DIR}/."

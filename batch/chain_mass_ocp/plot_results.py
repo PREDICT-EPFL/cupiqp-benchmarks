@@ -20,16 +20,22 @@ from pathlib import Path
 import numpy as np
 
 
-# moreau sits with the natively batched solvers (one IP trajectory per
-# QP, like cuPIQP) -- NOT with the stacked block-diagonal ones (cuclarabel,
-# qoco-gpu); it consumes the flat per-QP sparse data but batches natively.
-SOLVER_NAMES = ["cupiqp-ocp", "cupiqp-sparse", "moreau", "piqp-multistage",
+# The moreau variants sit with the natively batched solvers (one IP trajectory
+# per QP, like cuPIQP) -- NOT with the stacked block-diagonal ones (cuclarabel,
+# qoco-gpu); they consume the flat per-QP sparse data but batch natively.
+# moreau-cudss pins the KKT backend to cuDSS (GPU); moreau-qdldl pins it to
+# qdldl on a single CPU core. Plain "moreau" (auto-tuned backend) is kept for
+# older JSONs.
+SOLVER_NAMES = ["cupiqp-ocp", "cupiqp-sparse", "moreau", "moreau-cudss",
+                "moreau-qdldl", "piqp-multistage",
                 "cuclarabel", "hpipm", "qoco-gpu"]
 
 _PLOT_COLORS = {
     "cupiqp-ocp":      "#1f77b4",
     "cupiqp-sparse":   "#d62728",
     "moreau":    "#e377c2",
+    "moreau-cudss":    "#9467bd",
+    "moreau-qdldl":    "#17becf",
     "piqp-multistage": "#9467bd",
     "cuclarabel":      "#ff7f0e",
     "hpipm":           "#2ca02c",
@@ -39,6 +45,8 @@ _PLOT_MARKERS = {
     "cupiqp-ocp":      "o",
     "cupiqp-sparse":   "P",
     "moreau":    "D",
+    "moreau-cudss":    "D",
+    "moreau-qdldl":    "X",
     "piqp-multistage": "d",
     "cuclarabel":      "^",
     "hpipm":           "s",
@@ -47,23 +55,36 @@ _PLOT_MARKERS = {
 
 # LaTeX-friendly display names for the legend.
 _PLOT_LABELS = {
-    "cupiqp-ocp":      r"cuPIQP-OCP",
-    "cupiqp-sparse":   r"cuPIQP-sparse",
-    "moreau":    r"Moreau",
-    "piqp-multistage": r"PIQP-multistage",
-    "cuclarabel":      r"cuClarabel",
-    "hpipm":           r"HPIPM",
-    "qoco-gpu":        r"QOCO-GPU",
+    "cupiqp-ocp":      r"\textsc{cuPIQP}-multistage",
+    "cupiqp-sparse":   r"\textsc{cuPIQP}-sparse",
+    "moreau":    r"\textsc{Moreau}",
+    "moreau-cudss":    r"\textsc{Moreau}-cuDSS",
+    "moreau-qdldl":    r"\textsc{Moreau}-QDLDL",
+    "piqp-multistage": r"\textsc{PIQP}-multistage",
+    "cuclarabel":      r"\textsc{cuClarabel} (stacked)",
+    "hpipm":           r"\textsc{HPIPM}",
+    "qoco-gpu":        r"\textsc{QOCO-GPU}",
 }
+
+
+# Solvers present in the JSONs but excluded from every figure.
+_HIDDEN_SOLVERS = {"qoco-gpu"}
 
 
 def _ordered_active(results):
     keys = list(SOLVER_NAMES) + [k for k in results if k not in SOLVER_NAMES]
-    return [
+    active = [
         name for name in keys
         if name in results
+        and name not in _HIDDEN_SOLVERS
         and not np.all(np.isnan(np.array(results[name]["solve_median"], dtype=float)))
     ]
+    # Plain "moreau" (auto-tuned backend) is superseded by the pinned
+    # moreau-cudss / moreau-qdldl variants; hide it when either is present so
+    # the figures do not carry a third, redundant moreau curve.
+    if "moreau-cudss" in active or "moreau-qdldl" in active:
+        active = [n for n in active if n != "moreau"]
+    return active
 
 
 def _style_log_batch_axis(ax, B, batch_sizes):
@@ -166,7 +187,7 @@ def _plot_speedup(ax, results, active, B):
                         xytext=(0, 7), textcoords="offset points",
                         ha="center", va="bottom", fontsize=12, color=color,
                         zorder=4)
-    ax.set_ylabel(r"Speedup over HPIPM")
+    ax.set_ylabel(r"Speedup over \textsc{HPIPM}")
     # Linear y-axis (matplotlib default); include any sub-1 dips and the parity
     # line, with extra headroom above the peak for the annotations.
     if all_speedups:
@@ -180,7 +201,7 @@ def _plot_speedup(ax, results, active, B):
 
 
 def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
-                 show: bool = True):
+                 show: bool = True, legend: bool = True):
     import matplotlib
     if not show:
         matplotlib.use("Agg")
@@ -222,13 +243,18 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     _despine(axR)
 
     # Shared legend on top (drawn from the solve-time panel, which has every
-    # active solver, including the HPIPM reference absent from the speedup panel).
-    handles, labels = axL.get_legend_handles_labels()
-    leg = fig1.legend(handles, labels, loc="upper center",
-                      bbox_to_anchor=(0.5, 1.00), ncol=len(active),
-                      frameon=True, columnspacing=1.4, handletextpad=0.4)
-    leg.get_frame().set_facecolor("white")
-    leg.get_frame().set_edgecolor("none")
+    # active solver, including the HPIPM reference absent from the speedup
+    # panel). Legends are drawn only when ``legend`` is True (the first config
+    # of a sweep); the later configs share them, and the tight_layout rect is
+    # identical in both branches so every page keeps the same width when the
+    # figures are stacked in the paper.
+    if legend:
+        handles, labels = axL.get_legend_handles_labels()
+        leg = fig1.legend(handles, labels, loc="upper center",
+                          bbox_to_anchor=(0.5, 1.00), ncol=len(active),
+                          frameon=True, columnspacing=1.4, handletextpad=0.4)
+        leg.get_frame().set_facecolor("white")
+        leg.get_frame().set_edgecolor("none")
     fig1.tight_layout(rect=[0, 0, 1, 0.95])
     out_st = out_dir / f"{prefix}_performance.pdf"
     fig1.savefig(out_st, bbox_inches="tight")
@@ -239,7 +265,8 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     _plot_throughput(axT, results, active, B)
     axT.set_xlabel(r"Batch size $B$")
     _style_log_batch_axis(axT, B, batch_sizes)
-    axT.legend(loc="best", frameon=True)
+    if legend:
+        axT.legend(loc="best", frameon=True)
     axT.grid(True, which="major", alpha=0.5)
     axT.grid(True, which="minor", axis="y", alpha=0.2)
     axT.set_axisbelow(True)
@@ -276,7 +303,7 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     ax2.set_xlabel(r"Batch size $B$")
     ax2.set_ylabel(r"Max IPM iterations")
     _style_log_batch_axis(ax2, B, batch_sizes)
-    if plotted_any:
+    if plotted_any and legend:
         ax2.legend(loc="best", frameon=True)
     ax2.grid(True, which="major", alpha=0.5)
     ax2.set_axisbelow(True)
@@ -302,9 +329,12 @@ if __name__ == "__main__":
                    help="Path to a JSON file written by benchmark_chain_mass_batched.py.")
     p.add_argument("--no-show", action="store_true",
                    help="Skip plt.show() (useful for headless / scripted runs).")
+    p.add_argument("--no-legend", action="store_true",
+                   help="Skip every legend. Used for all but the first config "
+                        "of a sweep, whose figures carry the shared legends.")
     args = p.parse_args()
 
     results, batch_sizes, params = load_json(args.json_path)
     plot_results(results, batch_sizes, params,
                  out_dir=args.json_path.parent, prefix=args.json_path.stem,
-                 show=not args.no_show)
+                 show=not args.no_show, legend=not args.no_legend)

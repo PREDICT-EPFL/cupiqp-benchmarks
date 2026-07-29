@@ -41,47 +41,13 @@ _chain_mass_dir = str(
 if _chain_mass_dir not in sys.path:
     sys.path.insert(0, _chain_mass_dir)
 
-from typedef import SparseBatchedQPDataHost, UniformBatchedCsrMatrixHost  # noqa: E402
+from typedef import (  # noqa: E402
+    SparseBatchedQPDataHost,
+    UniformBatchedCsrMatrixHost,
+    OcpBatchSpec,
+)
 from chain_mass_system import ChainMassSystem  # noqa: E402
 
-
-@dataclass
-class OcpBatchSpec:
-    """Per-stage OCP data for the batch, with per-element weights and ``x0``.
-
-    The dynamics (``Ad, Bd``), the terminal cost ``QN``, and the box magnitudes
-    are shared by every problem in the batch. The stage cost weights ``Q, R``
-    and the initial state ``x0`` vary per batch element: each is randomly
-    perturbed at generation time (see ``generate_batched_chain_mass``), so the
-    batch is a family of nearby -- rather than identical -- optimal-control
-    problems. ``Q`` and ``R`` are therefore batched arrays (leading axis ``B``),
-    constant across the stages of a given problem. The OCP and HPIPM solver
-    wrappers consume this directly. Stages run ``k = 0 .. N`` with stage
-    variables ``y_k = [x_k; u_k]``; the cost uses ``Q, R`` for ``k < N`` and the
-    terminal ``QN`` at ``k = N``. There is no state-input cross term (``S = 0``)
-    and no general inequality (box bounds only).
-    """
-
-    N: int                 # horizon (number of dynamics steps); N+1 stages
-    nx: int                # state dimension (= 2 * M)
-    nu: int                # input dimension (= M - 1)
-    Ad: np.ndarray         # (nx, nx) discrete state transition
-    Bd: np.ndarray         # (nx, nu) discrete input matrix
-    Q: np.ndarray          # (B, nx, nx) per-element stage state cost
-    R: np.ndarray          # (B, nu, nu) per-element stage input cost
-    QN: np.ndarray         # (nx, nx) terminal state cost (shared across the batch)
-    nx_max: float          # state box magnitude (|x| <= nx_max for stages 1..N)
-    nu_max: float          # input box magnitude (|u| <= nu_max)
-    x0: np.ndarray         # (B, nx) per-element initial state
-
-    @property
-    def B(self) -> int:
-        return self.x0.shape[0]
-
-    @property
-    def dim(self) -> int:
-        """Flat stacked dimension D = N * (nx + nu) + nx."""
-        return self.N * (self.nx + self.nu) + self.nx
 
 
 def _build_flat_pattern(N, nx, nu, Ad, Bd, q_diag, r_diag, QN):

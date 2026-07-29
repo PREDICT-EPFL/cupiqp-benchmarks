@@ -10,11 +10,10 @@
 # density ~= DENSITY for every batch size); sparse solvers consume it directly
 # and dense solvers get a dense view. There are no box bounds.
 #
-# Per config: writes results/well_cond/<tag>.json, then plot_results.py writes
+# Per config: writes results/well_cond/<tag>.json, then plot_results_barplot.py writes
 # results/well_cond/<tag>_solve_time.pdf and <tag>_throughput.pdf, and
 # plot_results_lineplot.py writes the line-plot variants
-# (<tag>_solve_time_lineplot.pdf, <tag>_max_iter.pdf, <tag>_throughput.pdf,
-# <tag>_solve_time_throughput.pdf) alongside.
+# (<tag>_solve_time_throughput.pdf) alongside.
 #
 # Usage:
 #     ./run_benchmarks_wellcond.sh             # all configs, with plots
@@ -123,8 +122,11 @@ for cfg in "${CONFIGS[@]}"; do
             || echo "  WARNING: benchmark_projection.py exited non-zero (partial results kept)"
 
         if [[ "$PLOT" -eq 1 && -f "$out_json" ]]; then
-            "$PYTHON" plot_results.py "$out_json" --no-show
-            "$PYTHON" plot_results_lineplot.py "$out_json" --no-show
+            # Legends only on the first config; the later figures share them.
+            leg_flag=""
+            [[ "$idx" -gt 1 ]] && leg_flag="--no-legend"
+            "$PYTHON" plot_results_barplot.py "$out_json" --no-show $leg_flag
+            "$PYTHON" plot_results_lineplot.py "$out_json" --no-show $leg_flag
         fi
     } 2>&1 | tee "$out_log"
 done

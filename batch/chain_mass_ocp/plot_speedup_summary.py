@@ -37,9 +37,9 @@ _REFERENCE = "hpipm"        # numerator of the ratio
 # (solid line, circle = cuPIQP-OCP; dashed line, square = cuPIQP-sparse) so the
 # two read apart in grayscale as well as color.
 _SOLVERS = [
-    dict(key="cupiqp-ocp", label=r"cuPIQP-ocp", color="#1f77b4",
+    dict(key="cupiqp-ocp", label=r"\textsc{cuPIQP}-multistage", color="#1f77b4",
          marker="o", linestyle="-"),
-    dict(key="cupiqp-sparse", label=r"cuPIQP-sparse", color="#d62728",
+    dict(key="cupiqp-sparse", label=r"\textsc{cuPIQP}-sparse", color="#d62728",
          marker="s", linestyle="--"),
 ]
 
@@ -132,7 +132,7 @@ def plot_config_speedup(payload, out_path: Path, show: bool = True):
     ax.set_ylim(1.0, float(flat.max()) * 1.12)
 
     ax.set_xlabel(r"Batch size $B$")
-    ax.set_ylabel(r"Speedup over HPIPM")
+    ax.set_ylabel(r"Speedup over \textsc{HPIPM}")
     ax.grid(True, which="major", alpha=0.4)
     ax.set_axisbelow(True)
 

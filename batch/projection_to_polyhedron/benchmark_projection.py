@@ -31,7 +31,7 @@ Solvers run in-process (no subprocess wrapping) so
 Outer loop is batch size, inner is solver; every batch size covers the same
 pool, so cross-B comparisons share the same problem family.
 
-This script only runs the benchmark and writes JSON. Run ``plot_results.py`` on
+This script only runs the benchmark and writes JSON. Run ``plot_results_barplot.py`` on
 the resulting JSON to produce the figures.
 """
 
@@ -59,12 +59,14 @@ import scipy.sparse as sp
 import cupy as cp
 import nvtx
 
-from solver_interface import (
+from batched_solver_interface import (
     CupiqpDenseBatchedSolver,
     CupiqpSparseBatchedSolver,
     CupiqpSparseStackedBatchedSolver,
     QpaxBatchedSolver,
     MoreauBatchedSolver,
+    MoreauCudssBatchedSolver,
+    MoreauQdldlBatchedSolver,
     MoreauStackedBatchedSolver,
     CuClarabelBatchedSolver,
     QocoGpuBatchedSolver,
@@ -86,6 +88,8 @@ _SOLVER_CLASSES = {
     "cupiqp-sparse-stacked": CupiqpSparseStackedBatchedSolver,
     "qpax":                  QpaxBatchedSolver,
     "moreau":          MoreauBatchedSolver,
+    "moreau-cudss":    MoreauCudssBatchedSolver,
+    "moreau-qdldl":    MoreauQdldlBatchedSolver,
     "moreau-stacked":  MoreauStackedBatchedSolver,
     "cuclarabel":            CuClarabelBatchedSolver,
     "qoco-gpu":              QocoGpuBatchedSolver,
@@ -141,7 +145,11 @@ _VERIFY_TOL_FACTOR = 20.0
 # sets. A primal-only result (a solver that returns no duals) is checked on
 # primal feasibility alone. The threshold is the solver tolerance itself
 # (``tol``, from --tol), so every solver is held to the accuracy that was
-# actually requested rather than a looser fixed bar.
+# actually requested rather than a looser fixed bar. Besides the joint
+# verdict (n_optimal), the JSON also records how many problems satisfy each
+# criterion INDIVIDUALLY (n_primal_ok / n_dual_ok / n_gap_ok, per batch size
+# and per chunk; -1 = criterion unavailable), so a failing solver can be
+# attributed to feasibility vs stationarity vs gap.
 
 _USE_COLOR = sys.stdout.isatty()
 _BLUE = "\033[94m" if _USE_COLOR else ""
@@ -343,6 +351,9 @@ def _run_one(solver_name: str, B: int, ds: dict, pool: int,
             "n_x_not_in_polytope": n_bad,
             "n_q_inside_truth": n_q_inside,
             "n_correct_inside_q": int(extra.get("n_correct_inside_q", 0)),
+            "n_primal_ok": int(extra.get("n_primal_ok", -1)),
+            "n_dual_ok": int(extra.get("n_dual_ok", -1)),
+            "n_gap_ok": int(extra.get("n_gap_ok", -1)),
             "chunk_stats": r.chunk_stats,
         }
         bw = max(len(str(used)), 3)
@@ -355,6 +366,8 @@ def _run_one(solver_name: str, B: int, ds: dict, pool: int,
               f"solve/chunk={r.solve_time_ms:7.2f}ms "
               f"iter={iter_str} "
               f"kkt_ok={r.n_optimal:>{bw}d}/{r.total:<{bw}d} "
+              f"(p/d/g_ok={rec['n_primal_ok']}/{rec['n_dual_ok']}"
+              f"/{rec['n_gap_ok']}) "
               f"terminated={term_str}/{r.total:<{bw}d} "
               f"x_not_in_poly={n_bad:>{bw}d}/{used:<{bw}d} "
               f"q_in/out={n_q_inside:>{bw}d}/{used - n_q_inside:<{bw}d}",
@@ -419,6 +432,7 @@ def _aggregate(per_solver_raw, solvers, batch_sizes):
                    throughput=[], throughput_stderr=[],
                    update_mean=[], chunk_total_mean=[], throughput_total=[],
                    n_optimal=[], n_terminated=[], total=[], x_not_in_poly_frac=[],
+                   n_primal_ok=[], n_dual_ok=[], n_gap_ok=[],
                    n_iter_max=[], n_iter_per_qp=[], chunk_stats=[])
         for B in batch_sizes:
             rec = per_solver_raw[name].get(str(B))
@@ -431,6 +445,9 @@ def _aggregate(per_solver_raw, solvers, batch_sizes):
                 agg["n_terminated"].append(0)
                 agg["total"].append(B)
                 agg["x_not_in_poly_frac"].append(0.0)
+                agg["n_primal_ok"].append(-1)
+                agg["n_dual_ok"].append(-1)
+                agg["n_gap_ok"].append(-1)
                 agg["n_iter_max"].append(-1)
                 agg["n_iter_per_qp"].append(None)
                 agg["chunk_stats"].append(None)
@@ -464,6 +481,9 @@ def _aggregate(per_solver_raw, solvers, batch_sizes):
             n_bad = rec.get("n_x_not_in_polytope", 0)
             ntot = rec.get("B", B)
             agg["x_not_in_poly_frac"].append(n_bad / ntot if ntot > 0 else 0.0)
+            agg["n_primal_ok"].append(int(rec.get("n_primal_ok", -1)))
+            agg["n_dual_ok"].append(int(rec.get("n_dual_ok", -1)))
+            agg["n_gap_ok"].append(int(rec.get("n_gap_ok", -1)))
             agg["n_iter_max"].append(int(rec.get("n_iter_max", -1)))
             agg["n_iter_per_qp"].append(rec.get("n_iter_per_qp"))
             agg["chunk_stats"].append(rec.get("chunk_stats"))
@@ -584,7 +604,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(
         description="Run the polytope-projection benchmark from a saved sparse "
                     "dataset and save JSON. Generate datasets with "
-                    "generate_projection_dataset.py; plot with plot_results.py.",
+                    "generate_projection_dataset.py; plot with plot_results_barplot.py.",
     )
     p.add_argument("--data-file", dest="data_file", type=Path, required=True,
                    help="Sparse dataset .npz produced by generate_projection_dataset.py.")
@@ -614,4 +634,4 @@ if __name__ == "__main__":
         solvers=args.solvers, piqp_workers=args.piqp_workers, save_path=args.save,
     )
     save_json(results, batch_sizes, params, args.save)
-    print(f"To plot: python plot_results.py {args.save}")
+    print(f"To plot: python plot_results_barplot.py {args.save}")

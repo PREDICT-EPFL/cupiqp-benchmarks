@@ -38,14 +38,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import nvtx
 
-from solver_interface import (
+from batched_solver_interface import (
     CupiqpSparseBatchedSolver, CuClarabelBatchedSolver, QocoGpuBatchedSolver,
-    MoreauBatchedSolver)
+    MoreauBatchedSolver, MoreauCudssBatchedSolver, MoreauQdldlBatchedSolver,
+    CupiqpOcpBatchedSolver, HpipmOcpBatchedSolver,
+    PiqpMultistageBatchedSolver)
 from chain_mass_batched_problem import (
     OcpBatchSpec, load_chain_mass_dataset, build_batched_chain_mass_data)
-from ocp_batched_solver import CupiqpOcpBatchedSolver
-from hpipm_batched_solver import HpipmOcpBatchedSolver
-from piqp_batched_solver import PiqpMultistageBatchedSolver
 from validation import primal_diff_vs_ref
 
 
@@ -57,23 +56,29 @@ _OCP_SOLVERS = {
 # Solvers that consume the flat sparse QP data directly (no OCP spec).
 # cuClarabel and qoco-gpu are not batched: each solves the whole batch as one
 # stacked block-diagonal sparse QP (same stacked formulation as the projection
-# benchmark). moreau is NATIVELY batched (one interior-point trajectory
-# per QP, like cuPIQP) -- it merely takes the flat per-QP sparse data rather
-# than the per-stage OCP spec.
+# benchmark). The moreau variants are NATIVELY batched (one interior-point
+# trajectory per QP, like cuPIQP) -- they merely take the flat per-QP sparse
+# data rather than the per-stage OCP spec. moreau-cudss pins the KKT backend
+# to cuDSS (GPU); moreau-qdldl pins it to qdldl (CPU) AND pins the process to
+# a single core while it runs (moreau's internal thread pool has no size knob),
+# matching the single-threaded CPU protocol of the projection benchmark. Plain
+# "moreau" keeps the auto-tuned backend selection.
 _FLAT_SOLVERS = {
     "cupiqp-sparse": CupiqpSparseBatchedSolver,
     "cuclarabel": CuClarabelBatchedSolver,
     "qoco-gpu": QocoGpuBatchedSolver,
     "moreau": MoreauBatchedSolver,
+    "moreau-cudss": MoreauCudssBatchedSolver,
+    "moreau-qdldl": MoreauQdldlBatchedSolver,
 }
-# Default solver set. qoco-gpu and moreau are intentionally NOT here:
-# both are built against cuDSS 0.7.x, but this env pins cuDSS 0.8 (required by
-# cuPIQP via nvmath). Loading qoco on 0.8 aborts the whole process with an
-# uncatchable cuDSS error; moreau fails at setup ("cudssConfigSet UBATCH_INDEX
-# ... status 3"). Both therefore run in a SEPARATE conda env ("qoco", cuDSS
-# 0.7); invoke them there with --solvers qoco-gpu moreau. They stay
-# registered in _FLAT_SOLVERS above so that explicit invocation still works
-# (see run_benchmarks.sh's cuDSS-0.7 pass).
+# Default solver set. qoco-gpu and the moreau variants are intentionally NOT
+# here: both are built against cuDSS 0.7.x, but this env pins cuDSS 0.8
+# (required by cuPIQP via nvmath). Loading qoco on 0.8 aborts the whole process
+# with an uncatchable cuDSS error; moreau fails at setup ("cudssConfigSet
+# UBATCH_INDEX ... status 3"). All therefore run in a SEPARATE conda env
+# (cuDSS 0.7); invoke them there with --solvers qoco-gpu moreau-cudss
+# moreau-qdldl. They stay registered in _FLAT_SOLVERS above so that explicit
+# invocation still works (see run_benchmarks.sh's cuDSS-0.7 pass).
 SOLVER_NAMES = ["cupiqp-sparse", "cupiqp-ocp", "cuclarabel", "hpipm"]
 
 

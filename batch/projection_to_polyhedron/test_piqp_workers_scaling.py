@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import scipy.sparse as sp
 
-from solver_interface import PiqpSparseCpuBatchedSolver
+from batched_solver_interface import PiqpSparseCpuBatchedSolver
 from typedef import SparseBatchedQPDataHost, UniformBatchedCsrMatrixHost
 from generate_projection_dataset import generate_sparse_projection
 

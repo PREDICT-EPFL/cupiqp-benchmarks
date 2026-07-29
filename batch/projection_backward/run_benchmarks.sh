@@ -6,7 +6,10 @@
 # -- then benchmark_projection_backward.py loads it and times the forward solve
 # AND the backward pass that computes dL/dc for the differentiable solvers, each
 # with and without gradient smoothing (cupiqp-dense / -smooth,
-# cupiqp-sparse / -smooth, qpax / qpax-smooth). Finally plot_results.py renders
+# cupiqp-sparse / -smooth, qpax / qpax-smooth, moreau / moreau-smooth). The
+# moreau pair cannot run in this env (cuDSS 0.7 vs cuPIQP's cuDSS 0.8), so it
+# runs in the "$CUDSS07_ENV" conda env right after the main sweep and its
+# results are merged into the config's JSON. Finally plot_results.py renders
 # the figures.
 #
 # The problem geometry (condition number, redundant rows, density) is baked into
@@ -51,9 +54,9 @@ CONFIGS=(
     # "20  60 | 64 128 256 512 1024 2048 4096"
     # "40 120 | 64 128 256 512 1024 2048 4096"
     # "80 240 | 64 128 256 512 1024 2048 4096"
-    "20  60 | 512 1024 2048 4096"
-    "40 120 | 512 1024 2048 4096"
-    "80 240 | 512 1024 2048 4096"
+    "20  60 | 128 256 512 1024 2048 4096 8192"
+    "40 120 | 128 256 512 1024 2048 4096 8192"
+    "80 240 | 128 256 512 1024 2048 4096 8192"
 )
 # ---------------------------------------------
 
@@ -71,6 +74,27 @@ REDUNDANCY_FRAC="${REDUNDANCY_FRAC:-0}"     # 0 = no near-parallel duplicate row
 DENSITY="${DENSITY:-1.0}"                   # 1.0 = fully dense G pattern
 # SOLVERS="${SOLVERS:-cupiqp-dense cupiqp-dense-smooth cupiqp-sparse cupiqp-sparse-smooth qpax qpax-smooth}"
 SOLVERS="${SOLVERS:-cupiqp-dense cupiqp-dense-smooth qpax qpax-smooth}"
+
+# moreau / moreau-smooth run in a SEPARATE conda env: moreau is built against
+# cuDSS 0.7.x, but this env pins cuDSS 0.8 for cuPIQP (via nvmath) and the two
+# cuDSS majors share a soname, so they cannot coexist in one process. Per
+# config, right after the main sweep, they run in "$CUDSS07_ENV" into a side
+# JSON that is merged into the main <tag>.json BEFORE plotting; the main sweep
+# dumps its cuPIQP-dense reference gradients to a .npz (--grad-ref-save) so the
+# moreau pass can still be scored against them (--grad-ref-load). Disable with
+# RUN_CUDSS07=0.
+CUDSS07_ENV="${CUDSS07_ENV:-cupiqp-benchmark-2}"
+RUN_CUDSS07="${RUN_CUDSS07:-1}"
+CONDA_BASE="$(conda info --base 2>/dev/null || echo "$HOME/miniforge3")"
+
+# Run "python <args>" inside the cuDSS-0.7 env with a CLEAN loader path.
+# Clearing LD_LIBRARY_PATH stops this env's cuDSS 0.8 from leaking in and
+# shadowing the cuDSS-0.7 env's cuDSS 0.7; that env's own activation scripts
+# re-establish its library path.
+cudss07_python() {
+    LD_LIBRARY_PATH="" bash -c \
+        "source '$CONDA_BASE/etc/profile.d/conda.sh'; conda activate '$CUDSS07_ENV'; exec python \"\$@\"" _ "$@"
+}
 
 # Density as an integer percent for the output filename (e.g. 0.2 -> 20).
 DENSITY_PCT=$(awk "BEGIN{printf \"%.0f\", $DENSITY * 100}")
@@ -91,6 +115,19 @@ RESULTS_DIR="results"
 DATASET_DIR="${RESULTS_DIR}/datasets"
 mkdir -p "$DATASET_DIR"
 
+# Which moreau solvers are actually runnable in the cuDSS-0.7 env. Detected
+# once, used per config right after the main sweep.
+CUDSS07_SOLVERS=()
+if [[ "$RUN_CUDSS07" -eq 1 ]]; then
+    if cudss07_python -c "import moreau, torch" >/dev/null 2>&1; then
+        CUDSS07_SOLVERS+=("moreau" "moreau-smooth")
+    else
+        echo "conda env '$CUDSS07_ENV' does not have moreau + torch importable;"
+        echo "the moreau solvers will be skipped. (Set the env up with cuDSS 0.7 +"
+        echo "moreau, or pass RUN_CUDSS07=0 to silence this note.)"
+    fi
+fi
+
 idx=0
 for cfg in "${CONFIGS[@]}"; do
     idx=$((idx + 1))
@@ -108,6 +145,8 @@ for cfg in "${CONFIGS[@]}"; do
     dataset="${DATASET_DIR}/${tag}.npz"
     out_json="${RESULTS_DIR}/${tag}.json"
     out_log="${RESULTS_DIR}/${tag}.log"
+    grad_ref="${RESULTS_DIR}/${tag}_gradref.npz"
+    moreau_json="${RESULTS_DIR}/${tag}_moreau.json"
 
     # Run the config inside a group whose combined stdout+stderr is teed to a
     # per-config .log file, so the terminal still shows live output while a
@@ -149,8 +188,33 @@ for cfg in "${CONFIGS[@]}"; do
             --batch-sizes $batch_part \
             --solvers $SOLVERS \
             --save "$out_json" \
+            --grad-ref-save "$grad_ref" \
             "${forwarded[@]}" \
             || echo "  WARNING: benchmark_projection_backward.py exited non-zero (partial results kept)"
+
+        # moreau / moreau-smooth for THIS config, right after the main sweep:
+        # they run in the "$CUDSS07_ENV" conda env into a side JSON (scored
+        # against the main sweep's dumped reference gradients), which is then
+        # folded into the main <tag>.json so the plots see the full solver set.
+        if [[ ${#CUDSS07_SOLVERS[@]} -gt 0 && -f "$out_json" ]]; then
+            echo
+            echo "  Running cuDSS-0.7 solvers (${CUDSS07_SOLVERS[*]}) in conda env '$CUDSS07_ENV' ..."
+            cudss07_python benchmark_projection_backward.py \
+                --data-file "$dataset" \
+                --tol "$TOL" \
+                --max-iter "$MAX_ITER" \
+                --n-repeats "$N_REPEATS" \
+                --batch-sizes $batch_part \
+                --solvers "${CUDSS07_SOLVERS[@]}" \
+                --save "$moreau_json" \
+                --grad-ref-load "$grad_ref" \
+                "${forwarded[@]}" \
+                || echo "  WARNING: cuDSS-0.7 run failed for $tag"
+            if [[ -f "$moreau_json" ]]; then
+                "$PYTHON" "${GEN_DIR}/merge_qoco_into_json.py" "$out_json" "$moreau_json" \
+                    && rm -f "$moreau_json" "$grad_ref"
+            fi
+        fi
 
         if [[ "$PLOT" -eq 1 && -f "$out_json" ]]; then
             "$PYTHON" plot_results.py "$out_json" --no-show

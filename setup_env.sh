@@ -14,8 +14,8 @@
 # scripts). After this script finishes:
 #
 #     conda activate cupiqp-benchmark-1
-#     QOCO_ENV=cupiqp-benchmark-2 ./batch/projection_to_polyhedron/run_benchmarks_illcond.sh
-#     QOCO_ENV=cupiqp-benchmark-2 ./batch/chain_mass_ocp/run_benchmarks.sh
+#     CUDSS07_ENV=cupiqp-benchmark-2 ./batch/projection_to_polyhedron/run_benchmarks_illcond.sh
+#     CUDSS07_ENV=cupiqp-benchmark-2 ./batch/chain_mass_ocp/run_benchmarks.sh
 #
 # Sources that are NOT on PyPI are cloned into $SRC_DIR and installed from
 # the working tree:
@@ -272,5 +272,5 @@ echo "    python -c 'import qoco, moreau, torch'"
 echo
 echo "Run the benchmarks from env 1, pointing the cuDSS-0.7 pass at env 2:"
 echo "    conda activate $ENV1"
-echo "    QOCO_ENV=$ENV2 ./batch/projection_to_polyhedron/run_benchmarks_illcond.sh"
-echo "    QOCO_ENV=$ENV2 ./batch/chain_mass_ocp/run_benchmarks.sh"
+echo "    CUDSS07_ENV=$ENV2 ./batch/projection_to_polyhedron/run_benchmarks_illcond.sh"
+echo "    CUDSS07_ENV=$ENV2 ./batch/chain_mass_ocp/run_benchmarks.sh"

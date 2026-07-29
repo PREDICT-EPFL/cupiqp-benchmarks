@@ -62,6 +62,14 @@ SOLVER_COLORS = {
 SparseOrDense = Union[np.ndarray, sp.spmatrix]
 
 
+class SolveTimeLimitExceeded(Exception):
+    """A single solve ran longer than the per-solve ``time_limit``.
+
+    Raised by ``SingleQPSolver.benchmark`` so the benchmark workers record
+    the cell as FAILED (time limit) and move on to the next problem size.
+    """
+
+
 @dataclass
 class SingleQPData:
     """Single-problem QP data. Matrices may be dense numpy or scipy sparse.
@@ -166,9 +174,16 @@ class SingleQPSolver(ABC):
     """
     device: ClassVar[str] = 'cpu'
 
-    def __init__(self, tol_abs: float = 1e-6, max_iter: int = 300):
+    def __init__(self, tol_abs: float = 1e-6, max_iter: int = 300,
+                 time_limit: Optional[float] = None):
         self.tol_abs = tol_abs
         self.max_iter = max_iter
+        # Per-SOLVE wall-clock budget in seconds (None = unlimited). Enforced
+        # two ways: benchmark() aborts the remaining repeats as soon as one
+        # solve exceeds it, and solvers with a native time-limit setting
+        # (gurobi, cuclarabel, cuopt) additionally stop themselves mid-solve,
+        # so a single run cannot hang the sweep for hours.
+        self.time_limit = time_limit
 
     @property
     @abstractmethod
@@ -197,6 +212,11 @@ class SingleQPSolver(ABC):
 
         First solve after setup is a warm-up (factorization caches, JIT,
         etc.) and is excluded from ``solve_times_all``.
+
+        When ``time_limit`` is set, any single solve exceeding it raises
+        SolveTimeLimitExceeded: repeating a solve that is already over budget
+        would only multiply the overrun, and the harness records the cell as
+        FAILED anyway.
         """
         self._prepare_data(data)
 
@@ -205,14 +225,23 @@ class SingleQPSolver(ABC):
         t1 = time.perf_counter()
         setup_time_ms = (t1 - t0) * 1000.0
 
+        def _check_limit(elapsed_s: float, label: str) -> None:
+            if self.time_limit is not None and elapsed_s > self.time_limit:
+                raise SolveTimeLimitExceeded(
+                    f"{label} solve took {elapsed_s:.1f}s "
+                    f"(> {self.time_limit:.0f}s limit)")
+
         # Warm-up
+        t0 = time.perf_counter()
         self.solve()
+        _check_limit(time.perf_counter() - t0, "warm-up")
 
         solve_times = []
         for _ in range(n_repeats):
             t0 = time.perf_counter()
             self.solve()
             t1 = time.perf_counter()
+            _check_limit(t1 - t0, "timed")
             solve_times.append((t1 - t0) * 1000.0)
 
         result = self._collect_result()
@@ -222,6 +251,16 @@ class SingleQPSolver(ABC):
         result.solver_name = self.name
         result.device = self.device
         return result
+
+    def teardown(self) -> None:
+        """Release per-problem resources after a benchmark run.
+
+        The benchmark workers call this after every (solver, problem-size)
+        cell. The default is a no-op; solvers that strand GPU memory outside
+        the Python heap (e.g. cuClarabel's Julia-side globals) override it so
+        the next -- typically larger -- cell starts from a clean device
+        instead of running out of memory against leftovers.
+        """
 
 
 # ----------------------------------------------------------------------------
@@ -929,6 +968,10 @@ class GurobiSolver(SingleQPSolver):
         m.setParam('OptimalityTol', max(self.tol_abs, 1e-9))
         m.setParam('BarIterLimit', self.max_iter)
         m.setParam('Threads', 1)     # match other CPU solvers
+        if self.time_limit is not None:
+            # Native per-solve cap: gurobi holds the GIL inside C for the
+            # whole solve, so only gurobi itself can stop a runaway run.
+            m.setParam('TimeLimit', float(self.time_limit))
 
         x = m.addMVar(self._n, lb=self._x_l, ub=self._x_u, name='x')
         m.setObjective(0.5 * (x @ self._P @ x) + self._c @ x,
@@ -1730,6 +1773,8 @@ class CuClarabelSolver(SingleQPSolver):
         if self._nn_dim > 0:
             jl.seval(f"push!(cones, Clarabel.NonnegativeConeT({self._nn_dim}))")
 
+        # Native per-solve cap (Clarabel time_limit is in seconds; 0 = off).
+        _tl = float(self.time_limit) if self.time_limit is not None else 0.0
         jl.seval(f"""
             settings = Clarabel.Settings(
                 direct_solve_method = :cudss,
@@ -1737,6 +1782,7 @@ class CuClarabelSolver(SingleQPSolver):
                 tol_gap_rel = {self.tol_abs},
                 tol_feas    = {self.tol_abs},
                 max_iter    = {self.max_iter},
+                time_limit  = {_tl},
                 verbose     = false,
             )
             solver = Clarabel.Solver(settings)
@@ -1783,6 +1829,35 @@ class CuClarabelSolver(SingleQPSolver):
             solved=('solved' in status.lower()),
             y=y, lam=lam, mu=mu,
         )
+
+    def teardown(self) -> None:
+        """Release the GPU memory held by the Julia/CUDA/cuDSS solve.
+
+        cuClarabel runs inside a persistent Julia runtime, so the problem
+        matrices and the cuDSS factorization live in Julia globals that the
+        usual Python-side GPU-pool cleanup cannot see. Without this, every
+        cell strands GPU memory in Julia-land; the sweep accumulates it until
+        a later (larger) cell fails inside the native CUDA/cuDSS code. This
+        clears those globals and forces a Julia garbage collection plus a
+        CUDA memory reclaim, so every cell starts from a clean device. Safe
+        to call even if the Julia runtime was never initialized (no-op).
+        (Same cleanup as the batched benchmarks' cuclarabel interface.)
+        """
+        if not type(self)._jl_initialized:
+            return
+        try:
+            from juliacall import Main as jl
+            jl.seval(
+                "P = nothing; q = nothing; A = nothing; b = nothing; "
+                "cones = nothing; settings = nothing; solver = nothing; "
+                "GC.gc(); CUDA.reclaim()")
+        except Exception:
+            pass
+        # Drop the Python-side GPU handles so their CuPy pool blocks are
+        # released by the worker's pool cleanup.
+        for attr in ('_Pgpu', '_Agpu', '_qgpu', '_bgpu'):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
 
 # ---------------------------------------------------------------------------
@@ -1928,6 +2003,13 @@ class CuoptSolver(SingleQPSolver):
         self._settings = self._CuoptSettings()
         self._settings.set_optimality_tolerance(self.tol_abs)
         self._settings.set_parameter("log_to_console", "0")
+        if self.time_limit is not None:
+            # Native per-solve cap; cuOpt exposes it as a solver setting.
+            try:
+                self._settings.set_time_limit(float(self.time_limit))
+            except AttributeError:
+                self._settings.set_parameter("time_limit",
+                                             str(float(self.time_limit)))
 
     @nvtx.annotate("cuopt::solve", color=SOLVER_COLORS["cuopt"])
     def solve(self) -> None:

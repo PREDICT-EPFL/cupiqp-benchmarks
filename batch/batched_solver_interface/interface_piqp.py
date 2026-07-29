@@ -6,6 +6,8 @@ reused by the stacked GPU wrappers (cuclarabel, qoco-gpu).
 
 import os
 
+import nvtx
+
 import numpy as np
 
 from typedef import (
@@ -289,30 +291,55 @@ class PiqpDenseCpuBatchedSolver(PiqpCpuBatchedSolverBase):
 
 
 class PiqpCpuSingleSolverBase(PiqpCpuBatchedSolverBase):
-    """Single-process, single-thread PIQP CPU baseline.
+    """Single-process, SINGLE-CORE PIQP CPU baseline.
 
     Same problem build and same per-problem solve loop as the multiprocess
     base, but the whole batch is solved in this process: no worker subprocess
     and no inter-process result transfer. This is the natural single-process
     reference for the batched GPU solvers, without the IPC cost that
     ``PiqpCpuBatchedSolverBase(num_workers=1)`` would fold into the timed solve.
-    No ``threadpool_limits`` is applied (there are no sibling workers to
-    oversubscribe against); PIQP runs with its native threading.
+    The process is additionally PINNED TO ONE CORE for this solver's lifetime
+    (see ``_pin_one_core``) -- measured behavior was already
+    single-threaded (cpu/wall = 1.0), so this changes no numbers; it makes
+    the "-1core" name a kernel-enforced guarantee rather than an observation.
     ``num_workers`` is ignored.
 
     Subclasses set ``_SOLVER_KIND`` and ``_build_problems`` exactly as for the
     multiprocess base.
     """
 
+    _saved_affinity = None
+
+    def _pin_one_core(self) -> None:
+        """Restrict the process to ONE core (kernel-enforced CPU affinity).
+
+        The backend's internal threads still exist but time-share a single
+        core, so the timed solve is genuinely single-core. Restored by
+        ``teardown`` (which the harness always runs in a ``finally``), so the
+        pin never leaks to the next solver in the same process.
+        """
+        import os
+        if self._saved_affinity is None:
+            self._saved_affinity = os.sched_getaffinity(0)
+            os.sched_setaffinity(0, {min(self._saved_affinity)})
+
+    def _restore_affinity(self) -> None:
+        import os
+        if self._saved_affinity is not None:
+            os.sched_setaffinity(0, self._saved_affinity)
+            self._saved_affinity = None
+
     def _prepare_data(self, data: BatchedQPData) -> None:
         if not _PIQP_AVAILABLE:
             raise ImportError("piqp is required for the PIQP CPU solvers")
+        self._pin_one_core()
         self._data = data
         self._probs = self._build_problems(data)
 
     def setup(self) -> None:
         import piqp
 
+        self._pin_one_core()
         Solver = piqp.DenseSolver if self._SOLVER_KIND == "dense" \
             else piqp.SparseSolver
         self._out = _alloc_piqp_outputs(self._data)
@@ -342,6 +369,7 @@ class PiqpCpuSingleSolverBase(PiqpCpuBatchedSolverBase):
 
     def teardown(self) -> None:
         self._solver = None
+        self._restore_affinity()
 
 
 class PiqpSparseCpuSingleSolver(PiqpCpuSingleSolverBase):
@@ -370,3 +398,97 @@ class PiqpDenseCpuSingleSolver(PiqpCpuSingleSolverBase):
         return _build_piqp_dense_problems(_piqp_dense_data(data))
 
 
+
+
+# ---------------------------------------------------------------------------
+# PIQP with the sparse_multistage KKT backend (CPU, serial over the batch).
+# Exploits the block structure of optimal-control QPs through the stacked
+# variable order z = [x_0; u_0; ...; x_N]; consumes the flat sparse QP
+# directly (no OCP spec). Kept for completeness; not in any default set.
+# ---------------------------------------------------------------------------
+_PIQP_MULTISTAGE_COLOR = "purple"
+
+
+class PiqpMultistageBatchedSolver(BatchedQPSolver):
+    """PIQP (CPU) with the ``sparse_multistage`` KKT backend, run serially.
+
+    Consumes the flat stacked sparse QP (``SparseBatchedQPDataHost``) directly;
+    no OCP spec is needed because the multistage structure is implicit in the
+    variable ordering.
+    """
+
+    @property
+    def name(self) -> str:
+        return "piqp-multistage"
+
+    def _prepare_data(self, data) -> None:
+        if not _PIQP_AVAILABLE:
+            raise ImportError("piqp is not installed")
+        self._data = data
+        B = data.B
+        # Per-problem scipy CSC matrices (shared sparsity pattern) and vectors.
+        # Built here, outside the timed window.
+        self._P = [data.P.to_scipy_csc(i) for i in range(B)]
+        self._A = [data.A.to_scipy_csc(i) for i in range(B)]
+        self._c = data.c
+        self._b = data.b
+        self._x_l = data.x_l
+        self._x_u = data.x_u
+
+    @nvtx.annotate("piqp-multistage::setup", color=_PIQP_MULTISTAGE_COLOR)
+    def setup(self) -> None:
+        import piqp
+        solver = piqp.SparseSolver()
+        solver.settings.verbose = False
+        solver.settings.eps_abs = self.tol_abs
+        solver.settings.max_iter = self.max_iter
+        solver.settings.kkt_solver = piqp.sparse_multistage
+        solver.setup(P=self._P[0], c=self._c[0], A=self._A[0], b=self._b[0],
+                     G=None, h_l=None, h_u=None,
+                     x_l=self._x_l[0], x_u=self._x_u[0])
+        self._solver = solver
+
+    @nvtx.annotate("piqp-multistage::solve", color=_PIQP_MULTISTAGE_COLOR)
+    def solve(self) -> None:
+        data = self._data
+        B, D = data.B, data.n
+        solver = self._solver
+
+        x_flat = np.empty((B, D), dtype=np.float64)
+        status = np.empty(B, dtype=np.int64)
+        n_iter = np.empty(B, dtype=np.int64)
+        for i in range(B):
+            solver.update(P=self._P[i], c=self._c[i], A=self._A[i], b=self._b[i],
+                          G=None, h_l=None, h_u=None,
+                          x_l=self._x_l[i], x_u=self._x_u[i])
+            solver.solve()
+            r = solver.result
+            x_flat[i] = np.asarray(r.x, dtype=np.float64).reshape(D)
+            status[i] = int(r.info.status)
+            n_iter[i] = int(r.info.iter)
+
+        self._x_flat = x_flat
+        self._status = status
+        self._n_iter = n_iter
+
+    def _collect_result(self) -> BatchedQPResult:
+        import piqp
+        B = self._data.B
+        optimal = int(piqp.PIQP_SOLVED)
+        status = self._status
+        idx_nonoptimal = [i for i in range(B) if status[i] != optimal]
+        terminal = {optimal, int(piqp.PIQP_PRIMAL_INFEASIBLE),
+                    int(piqp.PIQP_DUAL_INFEASIBLE)}
+        idx_unterminated = [i for i in range(B) if status[i] not in terminal]
+
+        return BatchedQPResult(
+            x=self._x_flat,
+            setup_time_ms=0, solve_time_ms=0, solve_times_all=[],
+            n_optimal=B - len(idx_nonoptimal),
+            n_terminated=B - len(idx_unterminated),
+            total=B,
+            solver_name=self.name,
+            index_nonoptimal=idx_nonoptimal,
+            index_unterminated=idx_unterminated,
+            n_iter_max=int(self._n_iter.max()),
+        )

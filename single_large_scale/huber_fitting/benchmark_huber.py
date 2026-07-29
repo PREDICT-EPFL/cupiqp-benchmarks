@@ -84,6 +84,7 @@ def _run_solver_subprocess(solver_name: str, cells, args) -> list:
         '--n_runs', str(args.n_runs),
         '--max_iter', str(args.max_iter),
         '--tol_abs', str(args.tol_abs),
+        '--time_limit', str(args.time_limit),
         '--seed', str(args.seed),
         '--density', str(args.density),
         '--outlier_frac', str(args.outlier_frac),
@@ -185,6 +186,14 @@ def main():
                         help='Timed solves per configuration (excl. warmup).')
     parser.add_argument('--max_iter', type=int, default=200)
     parser.add_argument('--tol_abs', type=float, default=1e-6)
+    parser.add_argument('--time_limit', type=float, default=200.0,
+                        help='Per-SOLVE wall-clock cap in seconds '
+                             '(default 200). One solve exceeding it '
+                             'marks the cell FAILED and the sweep '
+                             'moves on; gurobi/cuclarabel/cuopt also '
+                             'get it as a native solver limit so a '
+                             'single solve cannot run away. Pass 0 '
+                             'to disable.')
     parser.add_argument('--out_json', type=str, default=None,
                         help='JSON output path (default: ./benchmark_huber.json).')
     parser.add_argument('--out_log', type=str, default=None,
@@ -201,7 +210,7 @@ def main():
                         help='Per-cell subprocess timeout in seconds. '
                              'The total subprocess budget for a solver is '
                              'this times the number of cells.')
-    parser.add_argument('--cell_timeout', type=float, default=150.0,
+    parser.add_argument('--cell_timeout', type=float, default=1500.0,
                         help='Per-cell wall-clock budget in seconds inside '
                              'the worker. A cell that exceeds this is '
                              'recorded as FAILED (TIMEOUT) and the sweep '

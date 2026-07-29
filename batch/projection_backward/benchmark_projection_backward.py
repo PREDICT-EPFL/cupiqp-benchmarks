@@ -86,8 +86,12 @@ from benchmark_projection import load_dataset, build_sparse_data
 
 
 # Each base solver appears with and without gradient smoothing. They are ordered
-# non-smoothed first (the three exact solvers) then smoothed, so the bar plot
-# draws the exact group first and the smoothed group second.
+# non-smoothed first (the exact solvers) then smoothed, so the bar plot draws
+# the exact group first and the smoothed group second. moreau / moreau-smooth
+# are in the registry but NOT in this default: they are built against cuDSS 0.7
+# and cannot share a process with cuPIQP (cuDSS 0.8), so run_benchmarks.sh runs
+# them in a separate conda env (via --solvers, with --grad-ref-load for the
+# gradient cross-check) and merges the results into the same JSON.
 SOLVER_NAMES = ["cupiqp-dense", "cupiqp-sparse", "qpax",
                 "cupiqp-dense-smooth", "cupiqp-sparse-smooth", "qpax-smooth"]
 
@@ -95,7 +99,8 @@ SOLVER_NAMES = ["cupiqp-dense", "cupiqp-sparse", "qpax",
 # other solver gets a dense view (``SparseBatchedQPDataHost.to_dense()``): the
 # cuPIQP dense backend needs dense arrays, and the qpax wrapper reads dense
 # P / G to stack its one-sided constraints.
-SPARSE_SOLVERS = {"cupiqp-sparse", "cupiqp-sparse-smooth"}
+SPARSE_SOLVERS = {"cupiqp-sparse", "cupiqp-sparse-smooth",
+                  "moreau", "moreau-smooth"}
 
 # grad_c relative errors are measured against the cuPIQP-dense reference that
 # uses the SAME relaxation as the solver being scored: the smoothed solvers are
@@ -204,6 +209,9 @@ def _run_one(solver_name, B, ds, gradx_all, tol, max_iter, n_repeats):
             "setup_time_ms": float(r.setup_time_ms),
             "forward_time_ms": float(r.forward_time_ms),
             "forward_times_all": [float(t) for t in r.forward_times_all],
+            "forward_after_backward_ms": float(r.forward_after_backward_ms),
+            "forward_after_backward_all": [float(t)
+                                           for t in r.forward_after_backward_all],
             "backward_time_ms": float(r.backward_time_ms),
             "backward_times_all": [float(t) for t in r.backward_times_all],
             "n_optimal": int(r.n_optimal),
@@ -233,31 +241,48 @@ def _aggregate(per_solver_raw, solvers, batch_sizes):
     results = {}
     for name in solvers:
         agg = dict(forward_median=[], forward_stderr=[],
+                   forward_after_backward_median=[],
                    backward_median=[], backward_stderr=[],
                    backward_throughput=[], backward_throughput_stderr=[],
                    setup_ms=[], n_optimal=[], total=[], n_iter_max=[],
                    grad_fro_rel=[], grad_frac_agree=[],
-                   grad_vs_cupiqp_dense=[], grad_vs_cupiqp_sparse=[])
+                   grad_vs_cupiqp_dense=[], grad_vs_cupiqp_sparse=[],
+                   # Raw per-repeat samples (one list per batch size), so
+                   # outliers stay diagnosable from the saved JSON alone.
+                   forward_times_all=[], forward_after_backward_all=[],
+                   backward_times_all=[])
         for B in batch_sizes:
             rec = per_solver_raw[name].get(str(B))
             if rec is None or not rec.get("ok", False):
                 for k in ("forward_median", "forward_stderr",
+                          "forward_after_backward_median",
                           "backward_median", "backward_stderr",
                           "backward_throughput", "backward_throughput_stderr",
                           "setup_ms", "grad_fro_rel", "grad_frac_agree",
                           "grad_vs_cupiqp_dense", "grad_vs_cupiqp_sparse"):
                     agg[k].append(float("nan"))
+                for k in ("forward_times_all", "forward_after_backward_all",
+                          "backward_times_all"):
+                    agg[k].append([])
                 agg["n_optimal"].append(0)
                 agg["total"].append(B)
                 agg["n_iter_max"].append(-1)
                 continue
             ft = np.array(rec["forward_times_all"])
+            # Records from before the standalone/training split have no
+            # forward_after_backward samples; fall back to the forward ones.
+            ft_ab = np.array(rec.get("forward_after_backward_all",
+                                     rec["forward_times_all"]))
             bt = np.array(rec["backward_times_all"])
             bt_tp = B / (bt / 1000.0)
             agg["forward_median"].append(float(np.median(ft)))
             agg["forward_stderr"].append(float(np.std(ft) / np.sqrt(len(ft))))
+            agg["forward_after_backward_median"].append(float(np.median(ft_ab)))
             agg["backward_median"].append(float(np.median(bt)))
             agg["backward_stderr"].append(float(np.std(bt) / np.sqrt(len(bt))))
+            agg["forward_times_all"].append([float(t) for t in ft])
+            agg["forward_after_backward_all"].append([float(t) for t in ft_ab])
+            agg["backward_times_all"].append([float(t) for t in bt])
             agg["backward_throughput"].append(float(np.median(bt_tp)))
             agg["backward_throughput_stderr"].append(
                 float(np.std(bt_tp) / np.sqrt(len(bt_tp))))
@@ -281,9 +306,22 @@ def _aggregate(per_solver_raw, solvers, batch_sizes):
 # ----------------------------------------------------------------------
 
 def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
-                  n_repeats=10, solvers=None, save_path=None):
+                  n_repeats=10, solvers=None, save_path=None,
+                  grad_ref_save=None, grad_ref_load=None):
     if solvers is None:
         solvers = list(SOLVER_NAMES)
+
+    # Cross-process gradient references. A run that includes the cuPIQP-dense
+    # reference solvers can persist their grad_c per batch size
+    # (``grad_ref_save``); a later run in ANOTHER process/env (e.g. the moreau
+    # pass, which cannot share a process with cuPIQP) loads them
+    # (``grad_ref_load``) so its solvers are still scored against the same
+    # reference. Keys are "<solver>::B<batch size>". Valid because the dataset
+    # file and the seeded cotangent make both runs solve identical problems.
+    grad_ref = {}
+    if grad_ref_load is not None:
+        with np.load(grad_ref_load) as z:
+            grad_ref = {k: z[k] for k in z.files}
 
     ds = load_dataset(Path(data_file))
     meta = ds["meta"]
@@ -292,7 +330,7 @@ def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
     seed = int(meta.get("seed", -1))
     B_max_data = ds["G_values"].shape[0]
     if batch_sizes is None:
-        batch_sizes = [16, 32, 64, 128, 256, 512]
+        batch_sizes = [128, 256, 512, 1024, 2048, 4096, 8192]
     B_max = max(batch_sizes)
 
     params = dict(n=n, n_inequalities=int(n_inequalities), B_max=int(B_max),
@@ -339,6 +377,12 @@ def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
         print(f"#  Problem size B = {B}")
         print(f"{'#'*60}")
         grad_c_by_solver = {}
+        # Inject loaded references for solvers not run in this process, so the
+        # per-B cross-check below scores against them transparently.
+        for ref_name in (_GRAD_REFERENCE_EXACT, _GRAD_REFERENCE_SMOOTH):
+            key = f"{ref_name}::B{B}"
+            if ref_name not in solvers and key in grad_ref:
+                grad_c_by_solver[ref_name] = grad_ref[key]
         with nvtx.annotate(f"sweep::B={B}", color="gray"):
             for name in solvers:
                 rec, grad_c = _run_one(
@@ -390,6 +434,16 @@ def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
             save_json(_aggregate(per_solver_raw, solvers, batch_sizes),
                       batch_sizes, params, Path(save_path))
 
+        # Persist the reference gradients incrementally (same crash-safety
+        # rationale) for a later --grad-ref-load run in another process.
+        if grad_ref_save is not None:
+            for ref_name in (_GRAD_REFERENCE_EXACT, _GRAD_REFERENCE_SMOOTH):
+                g = grad_c_by_solver.get(ref_name)
+                if g is not None:
+                    grad_ref[f"{ref_name}::B{B}"] = np.asarray(g)
+            Path(grad_ref_save).parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(grad_ref_save, **grad_ref)
+
     _print_table(batch_sizes, per_solver_raw, solvers)
 
     results = _aggregate(per_solver_raw, solvers, batch_sizes)
@@ -410,10 +464,19 @@ def _print_block(B, solvers, per_solver_raw):
                     else f"{'-':>3s}")
         fro_rel = rec.get("grad_fro_rel", float("nan"))
         frac = rec.get("grad_frac_agree", float("nan"))
+        # min/median/max over the repeats, so a single bad sample (outlier)
+        # is visible in the log instead of hiding inside the median.
+        ft = np.asarray(rec["forward_times_all"], dtype=float)
+        bt = np.asarray(rec["backward_times_all"], dtype=float)
+        ft_ab = np.asarray(rec.get("forward_after_backward_all",
+                                   rec["forward_times_all"]), dtype=float)
         print(f"  [{name:<{nw}s}] B={B}: "
               f"setup={rec['setup_time_ms']:8.1f}ms "
               f"fwd={rec['forward_time_ms']:7.3f}ms "
+              f"(min {ft.min():.3f} / max {ft.max():.3f}, "
+              f"after-bwd med {np.median(ft_ab):.3f}) "
               f"bwd={rec['backward_time_ms']:7.3f}ms "
+              f"(min {bt.min():.3f} / max {bt.max():.3f}) "
               f"iter={iter_str} "
               f"optimal={rec['n_optimal']:>4d}/{rec['total']:<4d} "
               f"grad_fro_rel(vs {_grad_reference_for(name)})={fro_rel:.2e} "
@@ -482,12 +545,23 @@ if __name__ == "__main__":
     p.add_argument("--n-repeats", dest="n_repeats", type=int, default=10)
     p.add_argument("--solvers", nargs="+", default=None,
                    help=f"Subset of solvers (default: {SOLVER_NAMES}).")
+    p.add_argument("--grad-ref-save", dest="grad_ref_save", type=Path,
+                   default=None,
+                   help="Save the reference solvers' grad_c per batch size to "
+                        "this .npz, for a later --grad-ref-load run in another "
+                        "process/env (e.g. the moreau pass).")
+    p.add_argument("--grad-ref-load", dest="grad_ref_load", type=Path,
+                   default=None,
+                   help="Load reference grad_c from a --grad-ref-save .npz so "
+                        "this run's solvers are scored against them even "
+                        "though the reference solvers do not run here.")
     args = p.parse_args()
 
     results, batch_sizes, params = run_benchmark(
         data_file=args.data_file, batch_sizes=args.batch_sizes, tol=args.tol,
         max_iter=args.max_iter, n_repeats=args.n_repeats, solvers=args.solvers,
         save_path=args.save,
+        grad_ref_save=args.grad_ref_save, grad_ref_load=args.grad_ref_load,
     )
     save_json(results, batch_sizes, params, args.save)
     print(f"To plot: python plot_results.py {args.save}")

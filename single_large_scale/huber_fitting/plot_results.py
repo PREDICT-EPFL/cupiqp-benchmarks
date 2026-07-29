@@ -14,11 +14,17 @@ import argparse
 import json
 import os
 import shutil
+import sys
 
 import numpy as np
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 results_dir = os.path.join(current_dir, 'results')
+
+# single_large_scale/ holds kkt.py (the solution-quality gate). It imports
+# only numpy/scipy, so pulling it in here adds no GPU dependency.
+sys.path.insert(0, os.path.dirname(current_dir))
+from kkt import annotate_quality, summarize_quality
 
 
 _SOLVER_STYLE = {
@@ -98,8 +104,16 @@ def plot_results(results, output_path):
     fig, ax = plt.subplots(figsize=(7, 4.5))
 
     series = {}
+    invalid_pts = []   # finite solves that failed the quality gate
     for r in results:
         if not r.get('finite', False):
+            continue
+        # Only solves that passed the KKT / objective gate enter the timing
+        # lines; failed ones are scattered separately so they stay visible
+        # without skewing the comparison. (Rows from an older JSON without a
+        # 'valid' field default to True for backward compatibility.)
+        if not r.get('valid', True):
+            invalid_pts.append((r['m'], r['mean_ms']))
             continue
         key = (r.get('m_n_ratio', 1.5), r['solver_name'])
         series.setdefault(
@@ -152,6 +166,13 @@ def plot_results(results, output_path):
                             color=color, alpha=0.12, linewidth=0)
         plotted_handles[(ratio, name)] = line
 
+    inv_handle = None
+    if invalid_pts:
+        inv_handle = ax.scatter(
+            [p[0] for p in invalid_pts], [p[1] for p in invalid_pts],
+            marker='x', s=45, color='black', linewidths=1.1, zorder=6,
+            label='failed KKT check')
+
     ax.set_xscale('log')
     ax.set_yscale('log')
     ax.set_xlabel(r'$m$ (number of observations)')
@@ -162,9 +183,12 @@ def plot_results(results, output_path):
         plotted_handles.keys(),
         key=lambda k: (_legend_rank(k[1]), k[0]),
     )
-    ax.legend([plotted_handles[k] for k in sorted_keys],
-              [plotted_handles[k].get_label() for k in sorted_keys],
-              loc='best', ncol=1)
+    legend_handles = [plotted_handles[k] for k in sorted_keys]
+    legend_labels = [plotted_handles[k].get_label() for k in sorted_keys]
+    if inv_handle is not None:
+        legend_handles.append(inv_handle)
+        legend_labels.append('failed KKT check')
+    ax.legend(legend_handles, legend_labels, loc='best', ncol=1)
     ax.grid(True, which='both', alpha=0.3, linewidth=0.5)
     fig.tight_layout()
     fig.savefig(output_path)
@@ -186,6 +210,11 @@ def main():
         '--m_n_ratio', type=float, nargs='+', default=None,
         help='Optional whitelist of m/n ratios to plot (e.g. 1.5). '
              'Default keeps all ratios present in the JSON.')
+    parser.add_argument(
+        '--tol_check', type=float, default=1e-4,
+        help='Relative KKT / objective-gap tolerance for the '
+             'solution-quality gate. Solves above this are drawn as '
+             '"failed KKT check" markers instead of timing lines.')
     args = parser.parse_args()
 
     with open(args.input_json) as f:
@@ -197,6 +226,11 @@ def main():
                    if any(abs(r.get('m_n_ratio', 0) - w) < 1e-9
                           for w in wanted)]
         print(f"Filtered to m/n in {sorted(wanted)}: {len(results)} rows.")
+
+    # Independent solution-quality gate: only solves that reach the same
+    # accuracy enter the timing comparison.
+    annotate_quality(results, tol_check=args.tol_check)
+    summarize_quality(results)
 
     os.makedirs(os.path.dirname(args.output_pdf), exist_ok=True)
     plot_results(results, args.output_pdf)

@@ -35,17 +35,12 @@ import numpy as np
 import scipy.sparse as sp
 
 
-# Verification/labelling tolerance = this factor times the solver tolerance,
-# matching benchmark_projection._VERIFY_TOL_FACTOR (IPM convergence is in the
-# KKT residual, so the feasibility label is judged a bit looser than the solver).
-_VERIFY_TOL_FACTOR = 20.0
-
-
 def generate_sparse_projection(n, n_inequalities, B_max, seed, density,
                                condition_number=1.0, redundancy_frac=0.0,
                                tol=1e-6, slack_lo=0.05, slack_hi=0.5,
-                               in_radius_hi=0.95,
-                               out_radius_lo=3.0, out_radius_hi=6.0):
+                               inside_frac=0.3,
+                               gamma_in_hi=0.95,
+                               gamma_out_lo=1.05, gamma_out_hi=2.0):
     """Build the sparse projection dataset as a dict of numpy arrays.
 
     Returns a dict with the shared CSR patterns/values for ``P`` and ``G``, the
@@ -128,33 +123,84 @@ def generate_sparse_projection(n, n_inequalities, B_max, seed, density,
     #      so the inscribed ellipsoid { D z : ||z|| <= 1 } lies inside {G x <= b}.
     #      Computed from the stored (unscaled) G and D; G itself is not scaled.
     #      Every row is nonempty, so reduceat over the CSR row segments is valid.
-    sq = values * values
     scaled_sq = (values * D[:, indices]) ** 2
     row_norms = np.sqrt(np.add.reduceat(scaled_sq, indptr[:-1], axis=1))  # (B_max, m)
     slack = rng.uniform(slack_lo, slack_hi, (B_max, m))
     h_u = row_norms + slack                                   # b
 
-    # ---- Queries: D-scaled so the "inside" half lands in the inscribed
-    #      ellipsoid (r < in_radius_hi => inside), the "outside" half beyond it.
+    # ---- Queries: boundary-relative construction. For each element i, sample
+    #      a unit direction z uniformly on S^{n-1} and walk along the ray
+    #      x(r) = r * (D_i z) to the polytope boundary of {x : G_i x <= b_i}:
+    #
+    #          r_max = min over rows j with a_j^T (D_i z) > tol
+    #                  of  b_j / (a_j^T (D_i z)).
+    #
+    #      The origin is interior (b > 0 by construction), so r_max is the first
+    #      boundary crossing; rows with a_j^T (D_i z) <= tol never limit motion
+    #      along the positive ray and are ignored. The query is then
+    #
+    #          q = gamma * r_max * (D_i z)
+    #
+    #      with gamma ~ U(0, gamma_in_hi) for exactly floor(inside_frac * B_max)
+    #      interior queries and gamma ~ U(gamma_out_lo, gamma_out_hi) for the
+    #      rest. Inside/outside is therefore DEFINED relative to the polytope
+    #      itself -- not the inscribed ellipsoid -- and no rejection sampling is
+    #      needed. Queries are shuffled afterwards so the interior and exterior
+    #      samples are not stored in contiguous blocks.
     rng_q = np.random.default_rng(seed + 1)
-    n_in = B_max // 2
     z = rng_q.standard_normal((B_max, n))
     z /= np.linalg.norm(z, axis=1, keepdims=True)
-    radii = np.empty(B_max)
-    radii[:n_in] = rng_q.uniform(0.0, in_radius_hi, n_in)
-    radii[n_in:] = rng_q.uniform(out_radius_lo, out_radius_hi, B_max - n_in)
-    qs = D * (z * radii[:, None])
-    qs = qs[rng_q.permutation(B_max)]
+    u = D * z                                        # ray directions D_i z
 
-    # ---- inside_mask from half-space feasibility using the stored (unscaled) G,
-    #      with the same relative tolerance/scale the after-solve verification uses.
+    # a_j^T (D_i z) for every row of every element, vectorized over the shared
+    # CSR pattern (same reduceat trick as the b computation above). Only rows
+    # with a strictly positive product limit motion along the positive ray;
+    # the threshold is a tiny division guard, NOT the solver tolerance -- a row
+    # with a small positive product still constrains the ray (its candidate
+    # b_j / (a_j^T D z) is just large) and must stay in the min, otherwise a
+    # "gamma < 1" query could land outside the polytope.
+    ray_tol = 1e-12
+    ray_terms = values * u[:, indices]
+    ray_prods = np.add.reduceat(ray_terms, indptr[:-1], axis=1)   # (B_max, m)
+    with np.errstate(divide="ignore"):
+        r_cand = np.where(ray_prods > ray_tol, h_u / ray_prods, np.inf)
+    r_max = r_cand.min(axis=1)                                    # (B_max,)
+    # Bounded polytope (m >= 2n w.h.p.): every ray must hit a facet.
+    assert np.isfinite(r_max).all(), (
+        "a query ray never hits the polytope boundary (unbounded direction); "
+        "increase n_inequalities")
+
+    n_in = int(np.floor(inside_frac * B_max))
+    gamma = np.empty(B_max)
+    gamma[:n_in] = rng_q.uniform(0.0, gamma_in_hi, n_in)
+    gamma[n_in:] = rng_q.uniform(gamma_out_lo, gamma_out_hi, B_max - n_in)
+    intended_inside = np.zeros(B_max, dtype=bool)
+    intended_inside[:n_in] = True
+
+    # Shuffle the interior/exterior ASSIGNMENT across batch elements (gamma and
+    # label together), so the two groups are not contiguous blocks. Each query
+    # must stay paired with its OWN polytope -- element i's q is built from
+    # element i's boundary r_max -- so the queries themselves are not permuted
+    # against the batch.
+    perm = rng_q.permutation(B_max)
+    gamma = gamma[perm]
+    intended_inside = intended_inside[perm]
+
+    qs = (gamma * r_max)[:, None] * u
+
+    # ---- Validation: the construction must place every intended interior query
+    #      inside {G x <= b} and every intended exterior query strictly outside.
     prod_terms = values * qs[:, indices]
     products = np.add.reduceat(prod_terms, indptr[:-1], axis=1)   # (B_max, m)
-    label_tol = _VERIFY_TOL_FACTOR * tol
-    g_fro = np.sqrt(sq.sum(axis=1))                              # (B_max,) unscaled G
-    b_inf = np.max(h_u, axis=1)                                  # (B_max,)
-    scale = np.maximum(g_fro, b_inf)
-    inside_mask = (products - h_u <= label_tol * scale[:, None]).all(axis=1)
+    viol = products - h_u
+    assert (viol[intended_inside] <= tol).all(), (
+        "an intended interior query violates G q <= b + tol")
+    assert (viol[~intended_inside].max(axis=1) > tol).all(), (
+        "an intended exterior query does not violate any inequality")
+
+    # The label IS the construction (validated above); no feasibility-threshold
+    # labelling is needed.
+    inside_mask = intended_inside
 
     # ---- P = I: diagonal CSR pattern, all-ones values.
     P_pattern = sp.eye(n, format="csr")
@@ -169,7 +215,7 @@ def generate_sparse_projection(n, n_inequalities, B_max, seed, density,
         # metadata
         n=n, n_inequalities=m, B_max=B_max, seed=seed, density=density,
         condition_number=condition_number, redundancy_frac=redundancy_frac,
-        n_dup_effective=n_dup, tol=tol,
+        n_dup_effective=n_dup, tol=tol, inside_frac=inside_frac,
         structural_density=structural_density,
         actual_value_density=actual_value_density, G_nnz=nnz,
         # sparse P
@@ -219,6 +265,7 @@ def _dataset_matches(path, args) -> bool:
                 "density": args.density,
                 "condition_number": args.condition_number,
                 "redundancy_frac": args.redundancy_frac, "tol": args.tol,
+                "inside_frac": args.inside_frac,
             }
             for k, v in close.items():
                 if k not in z.files or not np.isclose(float(z[k]), float(v)):
@@ -245,7 +292,11 @@ def main():
                    default=0.0, help="Fraction of rows made near-parallel duplicates.")
     p.add_argument("--seed", type=int, default=10)
     p.add_argument("--tol", type=float, default=1e-6,
-                   help="Solver tolerance the inside/outside label is scaled to.")
+                   help="Numerical tolerance for the ray/feasibility comparisons.")
+    p.add_argument("--inside-frac", dest="inside_frac", type=float, default=0.3,
+                   help="Fraction of queries placed INSIDE the polytope "
+                        "(floor(inside_frac * B_max) interior queries; the rest "
+                        "are placed outside, boundary-relative).")
     p.add_argument("--save", type=Path, required=True, help="Output .npz path.")
     p.add_argument("--force", action="store_true",
                    help="Regenerate even if a matching dataset already exists.")
@@ -260,6 +311,7 @@ def main():
         seed=args.seed, density=args.density,
         condition_number=args.condition_number,
         redundancy_frac=args.redundancy_frac, tol=args.tol,
+        inside_frac=args.inside_frac,
     )
     _check_dataset(ds)
 

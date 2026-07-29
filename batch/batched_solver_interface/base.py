@@ -41,19 +41,24 @@ from batch.kkt_residuals import kkt_residuals_from_result
 def _kkt_residual_summary(data, result, kkt_tol: float):
     """Score a batch of solutions against the independent KKT check.
 
-    Returns ``(n_optimal, summary)``. A problem is optimal iff the relative KKT
-    residuals that count toward the verdict -- primal, dual, and duality gap --
-    are all at or below ``kkt_tol``. The complementarity residual is still
-    computed and reported but is DELIBERATELY EXCLUDED from the pass/fail
-    decision: its product normalization is too strict on degenerate /
-    ill-conditioned active sets, flagging solutions that are otherwise feasible,
-    stationary, and zero-gap. ``np.nanmax`` ignores residuals a solver cannot
-    supply, so a primal-only result (no duals) is scored on primal feasibility
-    alone. ``summary`` holds the worst (max over the batch) of each relative
-    residual, so the actual solution quality is visible, not just the count:
-    ``primal_max``, ``dual_max``, ``compl_max``, ``gap_max``, ``worst_max``
-    (nan for a residual the solver did not report). ``worst_max`` is the
-    pass/fail residual and excludes complementarity.
+    Returns ``(n_optimal, summary, counts)``. A problem is optimal iff the
+    relative KKT residuals that count toward the verdict -- primal, dual, and
+    duality gap -- are all at or below ``kkt_tol``. The complementarity
+    residual is still computed and reported but is DELIBERATELY EXCLUDED from
+    the pass/fail decision: its product normalization is too strict on
+    degenerate / ill-conditioned active sets, flagging solutions that are
+    otherwise feasible, stationary, and zero-gap. ``np.nanmax`` ignores
+    residuals a solver cannot supply, so a primal-only result (no duals) is
+    scored on primal feasibility alone. ``summary`` holds the worst (max over
+    the batch) of each relative residual, so the actual solution quality is
+    visible, not just the count: ``primal_max``, ``dual_max``, ``compl_max``,
+    ``gap_max``, ``worst_max`` (nan for a residual the solver did not report).
+    ``worst_max`` is the pass/fail residual and excludes complementarity.
+    ``counts`` breaks the verdict down per criterion: ``n_primal_ok``,
+    ``n_dual_ok``, ``n_gap_ok`` are how many problems satisfy each residual
+    tolerance INDIVIDUALLY (so e.g. ``n_optimal < n_primal_ok`` shows the
+    failures come from the dual / gap side, not feasibility). A criterion the
+    solver's output cannot support (no duals) counts as -1 (unavailable).
     """
     kkt = kkt_residuals_from_result(data, result)
     # Complementarity is excluded from the verdict (too strict on degenerate
@@ -69,6 +74,16 @@ def _kkt_residual_summary(data, result, kkt_tol: float):
             return float("nan")
         return float(np.nanmax(a))
 
+    def _n_ok(a) -> int:
+        # Per-criterion pass count; nan residuals (criterion not supported by
+        # this solver's output) compare False and an all-nan criterion is
+        # reported as -1 rather than 0, so "unavailable" is distinguishable
+        # from "all failed".
+        a = np.asarray(a, dtype=np.float64)
+        if a.size == 0 or np.all(np.isnan(a)):
+            return -1
+        return int((a <= kkt_tol).sum())
+
     summary = {
         "primal_max": _mx(kkt.primal_residual),
         "dual_max": _mx(kkt.dual_residual),
@@ -76,7 +91,12 @@ def _kkt_residual_summary(data, result, kkt_tol: float):
         "gap_max": _mx(kkt.duality_gap),
         "worst_max": _mx(worst),
     }
-    return n_optimal, summary
+    counts = {
+        "n_primal_ok": _n_ok(kkt.primal_residual),
+        "n_dual_ok": _n_ok(kkt.dual_residual),
+        "n_gap_ok": _n_ok(kkt.duality_gap),
+    }
+    return n_optimal, summary, counts
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +335,12 @@ class BatchedQPSolver(ABC):
         ``n_optimal``, ``n_terminated``, ``total``, any per-chunk hook integer
         counts, and -- when ``kkt_tol`` is not None -- the worst relative KKT
         residuals over the chunk (``kkt_primal_max``, ``kkt_dual_max``,
-        ``kkt_compl_max``, ``kkt_gap_max``, ``kkt_worst_max``).
+        ``kkt_compl_max``, ``kkt_gap_max``, ``kkt_worst_max``) plus the
+        per-criterion pass counts ``n_primal_ok`` / ``n_dual_ok`` / ``n_gap_ok``
+        (how many problems in the chunk satisfy each residual tolerance
+        individually; -1 = criterion not supported by the solver's output).
+        The same three counts, summed over the pool, are also placed in
+        ``extra``.
         """
         if n_chunks < 1:
             raise ValueError("benchmark_chunks requires at least one chunk")
@@ -332,6 +357,7 @@ class BatchedQPSolver(ABC):
         n_iter_max = -1
         n_iter_per_qp_all = []   # per-QP iteration counts concatenated over the pool
         extra: dict = {}
+        crit_counts: dict = {}   # per-criterion KKT pass counts, one list per key
         agg_result = None
 
         try:
@@ -370,9 +396,10 @@ class BatchedQPSolver(ABC):
                 res = self._collect_result()
 
                 kkt_summary = None
+                kkt_counts = None
                 if kkt_tol is not None:
-                    chunk_optimal, kkt_summary = _kkt_residual_summary(
-                        chunk, res, kkt_tol)
+                    chunk_optimal, kkt_summary, kkt_counts = \
+                        _kkt_residual_summary(chunk, res, kkt_tol)
                 else:
                     chunk_optimal = res.n_optimal if res.n_optimal >= 0 else 0
                 n_optimal += chunk_optimal
@@ -405,6 +432,13 @@ class BatchedQPSolver(ABC):
                     # shows the actual KKT solution quality, not just the pass
                     # count. Judged optimal at kkt_tol.
                     rec.update({f"kkt_{k}": v for k, v in kkt_summary.items()})
+                if kkt_counts is not None:
+                    # Per-criterion pass counts over the chunk (primal / dual /
+                    # gap judged individually at kkt_tol; -1 = criterion not
+                    # supported by this solver's output).
+                    rec.update(kkt_counts)
+                    for k, v in kkt_counts.items():
+                        crit_counts.setdefault(k, []).append(int(v))
                 chunk_stats.append(rec)
 
                 if idx == 0:
@@ -412,6 +446,13 @@ class BatchedQPSolver(ABC):
                 del chunk   # free before building the next one (streaming)
         finally:
             self.teardown()
+
+        # Pool-level per-criterion pass counts, next to the summed hook counts
+        # in ``extra``. -1 propagates: a criterion no chunk could judge (no
+        # duals) stays "unavailable" instead of summing to a misleading 0.
+        for k, vals in crit_counts.items():
+            extra[k] = (-1 if all(v < 0 for v in vals)
+                        else sum(v for v in vals if v >= 0))
 
         agg_result.setup_time_ms = setup_time_ms
         agg_result.update_time_ms = float(np.mean(update_ms)) if update_ms else 0.0

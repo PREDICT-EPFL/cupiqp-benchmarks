@@ -177,6 +177,11 @@ class MoreauBatchedSolver(BatchedQPSolver):
     host<->device transfer.
     """
 
+    # KKT backend knobs, overridden by the fixed-backend subclasses below.
+    _DIRECT_METHOD = "cudss"
+    _DEVICE = "auto"
+    _AUTO_TUNE = True
+
     # First-choice placement of the value tensors, before the auto-tuner has
     # picked a device; updated by _follow_tuned_device() after the first solve.
     _target_device = "cuda"
@@ -264,20 +269,22 @@ class MoreauBatchedSolver(BatchedQPSolver):
         cones = moreau.Cones(num_zero_cones=self._num_zero,
                              num_nonneg_cones=self._num_nonneg)
         
-        # NOTE: we're setting it to auto, letting Moreau itself to choose.
+        # KKT backend from the class knobs: the base class pins cudss (GPU);
+        # the fixed-backend subclasses select cudss/faer-1t explicitly with
+        # tuning disabled, so each variant is measured on exactly one path.
         ipm_settings = moreau.IPMSettings(
-            direct_solve_method="auto",
+            direct_solve_method=self._DIRECT_METHOD,
             tol_feas=self.tol_abs,
             cudss_ir_steps=0,
         )
         settings = moreau.Settings(
             solver='ipm',
             batch_size=B,
-            auto_tune=True,
+            auto_tune=self._AUTO_TUNE,
             max_iter=self.max_iter,
             enable_grad=False,
             ipm_settings=ipm_settings,
-            device="auto",
+            device=self._DEVICE,
         )
 
         self._solver = MoreauTorchSolver(
@@ -370,8 +377,81 @@ class MoreauBatchedSolver(BatchedQPSolver):
             solver_name=self.name,
             index_nonoptimal=idx_nonoptimal, index_unterminated=idx_unterminated,
             n_iter_max=int(np.max(iters)),
+            n_iter_per_qp=np.asarray(iters, dtype=int),
             **duals,
         )
+
+
+class MoreauCudssBatchedSolver(MoreauBatchedSolver):
+    """Natively batched moreau with the KKT backend PINNED to cuDSS (GPU)."""
+
+    _DIRECT_METHOD = "cudss"
+    _DEVICE = "cuda"
+    _AUTO_TUNE = False
+    _target_device = "cuda"
+
+    @property
+    def name(self) -> str:
+        return "moreau-cudss"
+
+
+class MoreauQdldlBatchedSolver(MoreauBatchedSolver):
+    """Natively batched moreau with the KKT backend PINNED to qdldl (CPU),
+    and the PROCESS pinned to ONE core while this solver is alive.
+
+    moreau parallelizes over batch members with an internal thread pool that
+    exposes no size knob and ignores RAYON_NUM_THREADS / OMP_NUM_THREADS
+    (measured ~9 busy cores). To make its CPU timing comparable with the
+    single-threaded PIQP reference loop, this wrapper restricts the process
+    to a single core via CPU affinity for its lifetime: set in
+    ``_prepare_data`` (before the pool's threads are spawned) and restored in
+    ``teardown`` (which ``benchmark`` always runs in a ``finally``), so other
+    solvers in the same process are unaffected.
+    """
+
+    _DIRECT_METHOD = "qdldl"
+    _DEVICE = "cpu"
+    _AUTO_TUNE = False
+    _target_device = "cpu"
+
+    _saved_affinity = None
+
+    @property
+    def name(self) -> str:
+        return "moreau-qdldl"
+
+    def _pin_one_core(self) -> None:
+        """Restrict the process to ONE core (kernel-enforced CPU affinity).
+
+        The backend's internal threads still exist but time-share a single
+        core, so the timed solve is genuinely single-core. Restored by
+        ``teardown`` (which the harness always runs in a ``finally``), so the
+        pin never leaks to the next solver in the same process.
+        """
+        import os
+        if self._saved_affinity is None:
+            self._saved_affinity = os.sched_getaffinity(0)
+            os.sched_setaffinity(0, {min(self._saved_affinity)})
+
+    def _restore_affinity(self) -> None:
+        import os
+        if self._saved_affinity is not None:
+            os.sched_setaffinity(0, self._saved_affinity)
+            self._saved_affinity = None
+
+    def _prepare_data(self, data) -> None:
+        self._pin_one_core()
+        super()._prepare_data(data)
+
+    def setup(self) -> None:
+        # Re-pin in case the update_data fallback path ran teardown (which
+        # restores affinity) before re-running setup.
+        self._pin_one_core()
+        super().setup()
+
+    def teardown(self) -> None:
+        self._restore_affinity()
+        super().teardown()
 
 
 class MoreauStackedBatchedSolver(MoreauBatchedSolver):
