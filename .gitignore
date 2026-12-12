@@ -1,53 +1,36 @@
-# Byte-compiled / optimized / DLL files
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
+.pytest_cache/
 
-*.tex
-
-# Nsight profiling results
-*.nsys-rep
-*.sqlite
-
-# Benchmark results / generated artifacts
-**/results/
-*.log
-*.json
-*.png
-*.pdf
-*.csv
-*.npz
-
-# C extensions
+# Build products (C++ baselines, acados generated code)
+*.egg-info/
+build/
+build_*/
 *.so
 
-# Distribution / packaging
-build/
-dist/
-*.egg-info/
-*.egg
+# Downloaded datasets and generated problem data
+**/raw/
+**/data/
+**/data_legacy_*/
 
-# Environments
-.env
-.venv
-env/
-venv/
-ENV/
+# Benchmark outputs
+**/results/
+**/outputs/
+**/videos/
+*.log
+*.npz
+*.parquet
+*.mp4
+*.pdf
+*.png
 
-# Caches
-.pytest_cache/
-.mypy_cache/
-.ipynb_checkpoints
+# Third-party sources cloned locally
+external/
 
-# IDE
+# Editors and OS
 .vscode/
 .idea/
 *.swp
-*.swo
 *~
-
-# OS generated files
 .DS_Store
-Thumbs.db
-
-*.orig

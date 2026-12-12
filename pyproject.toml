@@ -1,0 +1,43 @@
+# Python dependencies of the benchmarks: `pip install -e .` installs everything. The CPU baselines are built with
+# solver_interface/cpu_solvers/build_cpu_solvers.sh.
+# Nothing is installed as a package; the scripts run from the repository root.
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cupiqp-benchmarks"
+version = "0.1.0"
+description = "Robotics benchmarks of the cuPIQP paper."
+requires-python = ">=3.10"
+dependencies = [
+  # cuPIQP and the GPU stack (CUDA 13)
+  "cupiqp[cuda13]>=0.1.1",
+  "cupy-cuda13x>=13.6",
+  "nvtx>=0.2",
+  "numpy>=2.0",
+  "scipy>=1.13",
+  "matplotlib>=3.8",
+  # baseline solvers
+  "piqp>=0.6",
+  "qpax>=0.1.3",
+  "jax[cuda13]>=0.6",
+  "moreau[cuda13]>=0.5",     # shares cuDSS 1.0 with cuPIQP (nvmath-python >= 1.1)
+  # WBC data generation and videos (the IK data script makes its own environment)
+  "pin>=3.0",
+  "mujoco>=3.2",
+  "qpsolvers[daqp]>=4.0",
+  "clarabel>=0.9",
+  "robot_descriptions>=1.12",
+  "huggingface_hub>=0.20",
+  # differentiable quadrotor MPC
+  "torch>=2.4",
+  "cvxpy>=1.5",
+  "mediapy>=1.2",
+  "pillow>=10",
+  "pytest>=7",
+]
+
+[tool.setuptools]
+packages = []
