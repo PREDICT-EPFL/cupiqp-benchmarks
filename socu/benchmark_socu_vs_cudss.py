@@ -264,6 +264,7 @@ class CudssSpdBatched:
                 ubatch.dtype.itemsize,
             )
         self._solver.plan_config.reordering_algorithm = DirectSolverAlgType.ALG_DEFAULT
+        self._solver.plan_config.use_superpanels = 1   # TODO: consider to enable superpanel or not
         self._solver.solution_config.ir_num_steps = 0
 
         # Raw cuDSS handles for allocation-free factor/solve via execute().

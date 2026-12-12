@@ -367,7 +367,8 @@ def run_benchmark(data_file, batch_sizes=None, tol=1e-6, max_iter=100,
     print(_blue(f"  grad_c relative errors: smoothed solvers vs "
                 f"'{_GRAD_REFERENCE_SMOOTH}', exact solvers vs "
                 f"'{_GRAD_REFERENCE_EXACT}' (matched relaxation => consistency "
-                "check; they should agree).\n"))
+                "check; they should agree)."))
+    print()
 
     gradx_all = generate_cotangent(B_max, n, seed)
 

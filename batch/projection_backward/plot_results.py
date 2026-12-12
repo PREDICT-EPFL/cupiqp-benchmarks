@@ -1,7 +1,7 @@
 """
 Plot the polytope-projection BACKWARD benchmark JSON.
 
-Produces four figures next to the JSON. Throughout, colour encodes the backend
+Produces three figures next to the JSON. Throughout, colour encodes the backend
 (cuPIQP-dense blue, cuPIQP-sparse orange, qpax green); a backend's exact and
 gradient-smoothing (``-smooth``) variants share the same colour and are told
 apart by hatching (exact plain, smoothed hatched):
@@ -28,11 +28,6 @@ apart by hatching (exact plain, smoothed hatched):
      smoothed), log y. Isolates the cost of differentiation and the extra
      relaxed-KKT Newton work the ``-smooth`` variants do in backward(). qpax is
      excluded because its backward column is not the same decomposition.
-  4. ``{prefix}_exact_grad_error.pdf`` -- cross-family correctness check of the
-     EXACT gradient (log y): relative Frobenius error of qpax's grad_c against
-     cuPIQP-dense and against cuPIQP-sparse, vs batch size. cuPIQP and qpax are
-     independent implementations of the exact KKT differentiation, so their
-     agreement validates both. Written only when the qpax exact data is present.
 
 Usage:
     python plot_results.py results/benchmark_projection_backward.json
@@ -346,25 +341,27 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
         _it_max = float(np.nanmax(np.where(_it_all >= 0, _it_all, np.nan)))
         ax_iter.set_ylim(0, _it_max * 1.15 if _it_max > 0 else 1.0)
 
-    # Legends above: backend colours (left) + exact/smoothed fill key (right).
-    _gi_backend = [mlines.Line2D([], [], color=_BACKEND_COLORS[b],
+    # One combined legend above the top panel: backend colours followed by the
+    # exact/smoothed fill key. A single centered legend (instead of two
+    # separately anchored ones) cannot overlap itself; ncol wraps it into at
+    # most two rows.
+    _gi_handles = [mlines.Line2D([], [], color=_BACKEND_COLORS[b],
                                  marker=_BACKEND_MARKERS[b], linestyle="none",
-                                 markersize=6, label=_BACKEND_LABELS[b])
+                                 markersize=7, label=_BACKEND_LABELS[b])
                    for b in _backends]
-    _gi_fill = [
+    _gi_handles += [
         mlines.Line2D([], [], color="0.3", marker="o", linestyle="none",
-                      markersize=6, label="exact"),
+                      markersize=7, label="exact"),
         mlines.Line2D([], [], color="0.3", marker="o", linestyle="none",
-                      markerfacecolor="none", markersize=6, label="smoothed"),
+                      markerfacecolor="none", markersize=7, label="smoothed"),
     ]
-    _leg_gi = ax_err.legend(handles=_gi_backend, loc="lower left",
-                            bbox_to_anchor=(0.0, 1.01), ncol=len(_gi_backend),
-                            frameon=False, fontsize=22, columnspacing=1.2,
-                            handletextpad=0.4, borderaxespad=0.0)
-    ax_err.add_artist(_leg_gi)
-    ax_err.legend(handles=_gi_fill, loc="lower right", bbox_to_anchor=(1.0, 1.01),
-                  ncol=2, frameon=False, fontsize=22, columnspacing=1.2,
-                  handletextpad=0.4, borderaxespad=0.0)
+    _gi_ncol = min(len(_gi_handles), 3)
+    _gi_handles, _gi_labels = _legend_rowmajor(
+        _gi_handles, [h.get_label() for h in _gi_handles], _gi_ncol)
+    ax_err.legend(handles=_gi_handles, labels=_gi_labels,
+                  loc="lower center", bbox_to_anchor=(0.5, 1.02),
+                  ncol=_gi_ncol, frameon=False, fontsize=_FS_LEGEND,
+                  columnspacing=1.2, handletextpad=0.4, borderaxespad=0.0)
 
     out_pdf_gi = out_dir / f"{prefix}_grad_iter.pdf"
     fig_gi.savefig(out_pdf_gi, bbox_inches="tight")
@@ -430,58 +427,6 @@ def plot_results(results, batch_sizes, params, out_dir: Path, prefix: str,
     out_pdf_b = out_dir / f"{prefix}_backward_time.pdf"
     fig_bwd.savefig(out_pdf_b, bbox_inches="tight")
     print(f"Figure saved to {out_pdf_b}")
-
-    # ---- Figure 3: exact-gradient cross-family error -------------------
-    # cuPIQP and qpax are independent implementations of the exact KKT
-    # differentiation, so comparing qpax's exact gradient to each cuPIQP exact
-    # backend is a genuine correctness cross-check (unlike the dense-vs-sparse
-    # gap, which is one implementation against itself). Two curves vs batch
-    # size, log y: relative Frobenius error of qpax's grad_c against
-    # cuPIQP-dense and against cuPIQP-sparse. Written only when the qpax exact
-    # data is present in the JSON.
-    _q = results.get("qpax", {})
-    _cross = {
-        "cupiqp-dense": np.array(_q.get("grad_vs_cupiqp_dense",
-                                        [np.nan] * n_groups), dtype=np.float64),
-        "cupiqp-sparse": np.array(_q.get("grad_vs_cupiqp_sparse",
-                                         [np.nan] * n_groups), dtype=np.float64),
-    }
-    if any(np.isfinite(v).any() for v in _cross.values()):
-        fig_x, ax_x = plt.subplots(figsize=(fig_w, 4.6))
-        # The two cuPIQP backends produce essentially the same gradient, so the
-        # two curves nearly coincide. Distinct linestyle + marker fill (dense:
-        # solid, filled; sparse: dashed, hollow) keep both readable on overlap.
-        _cross_style = {
-            "cupiqp-dense":  dict(linestyle="-", fill=True, zorder=3),
-            "cupiqp-sparse": dict(linestyle="--", fill=False, zorder=4),
-        }
-        for ref_name, err in _cross.items():
-            err_plot = np.where(err > 0, err, np.nan)
-            st = _cross_style[ref_name]
-            color = _BACKEND_COLORS[ref_name]
-            ax_x.plot(group_centers, err_plot, color=color,
-                      marker=_BACKEND_MARKERS[ref_name], linestyle=st["linestyle"],
-                      linewidth=1.8, markersize=9,
-                      markerfacecolor=(color if st["fill"] else "white"),
-                      markeredgecolor=color, markeredgewidth=1.3,
-                      zorder=st["zorder"],
-                      label=rf"qpax vs {_BACKEND_LABELS[ref_name]}")
-        ax_x.set_yscale("log")
-        ax_x.set_ylabel(r"Exact grad.\ rel.\ error")
-        ax_x.set_xlabel(r"Batch size $B$")
-        ax_x.set_xticks(group_centers)
-        ax_x.set_xticklabels([str(B) for B in batch_sizes])
-        ax_x.grid(True, axis="both", which="major", alpha=0.45, linewidth=0.8)
-        ax_x.grid(True, axis="y", which="minor", alpha=0.22, linewidth=0.6)
-        ax_x.tick_params(axis="y", which="minor", length=3)
-        ax_x.set_axisbelow(True)
-        ax_x.spines["right"].set_visible(False)
-        ax_x.spines["top"].set_visible(False)
-        ax_x.legend(loc="best", frameon=False, fontsize=_FS_LEGEND)
-        out_pdf_x = out_dir / f"{prefix}_exact_grad_error.pdf"
-        fig_x.tight_layout()
-        fig_x.savefig(out_pdf_x, bbox_inches="tight")
-        print(f"Figure saved to {out_pdf_x}")
 
     if show:
         plt.show()
